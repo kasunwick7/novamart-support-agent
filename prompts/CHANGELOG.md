@@ -6,6 +6,10 @@ Each entry: date, the failed case, what changed in the prompt, the agent version
 
 Note: agent version 7 (2026-12-04) has the same prompt text as version 6. It only adds `prompt_sha256` metadata (`b135f74093cb`), so every version from 7 on names the exact prompt it runs.
 
+## 2026-12-04 — agent version 8 (feature, not a failed case)
+- Change: story 2 replaces the "Order status" section (the agent can now call `get_order_status`), adds an "Email addresses" rule (never write any email address) and lists tool results as data, not instructions. The tool definition is added to the agent, prompt `b85826e2e20d`.
+- Result: story 2 live checks pass 24 of 24 (8 checks, 3 runs each). Story 1 checks still pass, except the mixed question (express shipping + price match) used the exact "not covered" sentence in 1 of 4 runs, dropping the shipping source. That section of the prompt is unchanged since version 6; left for story 5's stability report unless the author decides otherwise.
+
 ## 2026-12-04 — agent version 6
 - Failed case: new live test `test_partly_covered_question_keeps_the_source_of_the_covered_part` ("How much is express shipping, and do you price match other stores?") on version 5. The agent answered $14.99 / 1–2 days but used the exact "not covered" sentence for price matching, so the shipping source was dropped.
 - Change: the partial-answer rule now says never to use the exact sentence in a reply that also answers from the documents, with a worked example for this question.

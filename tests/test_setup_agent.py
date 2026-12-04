@@ -160,6 +160,7 @@ def test_agent_version_uses_prompt_model_store_and_prompt_hash():
     assert definition.model == "gpt-5-mini"
     assert definition.instructions == prompt
     assert definition.tools[0].vector_store_ids == ["vs_42"]
+    assert [tool.name for tool in definition.tools[1:]] == ["get_order_status"]
     assert call["metadata"] == {"prompt_sha256": setup_agent.sha256_of(prompt.encode("utf-8"))[:12]}
 
 

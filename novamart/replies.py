@@ -4,6 +4,7 @@ Pure functions with no network calls, so unit tests can feed them fake responses
 
 A response's `output` is a list of items. The ones used here:
 - "file_search_call": the agent searched the policy documents; `queries` holds what it searched for.
+- "function_call": the model asks our code to run a tool (see novamart/tools.py).
 - "message": the reply; each "output_text" part has `text` and `annotations`, and a
   "file_citation" annotation names a policy file the answer drew on.
 """
@@ -41,6 +42,11 @@ def _text_parts(response: Any) -> list[Any]:
         for part in (getattr(message, "content", None) or [])
         if getattr(part, "type", None) == "output_text"
     ]
+
+
+def function_calls(response: Any) -> list[Any]:
+    """The tool calls the model asked for: items with `name`, `arguments` (JSON text) and `call_id`."""
+    return _items(response, "function_call")
 
 
 def file_search_queries(response: Any) -> list[list[str]]:

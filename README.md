@@ -24,10 +24,19 @@ uv run python -m novamart.setup_agent
 
 ```powershell
 uv run python -m novamart.chat           # chat with the agent
-uv run python -m novamart.chat --debug   # also show file searches, cited files, tokens and latency
+uv run python -m novamart.chat --debug   # also show file searches, tool calls, session state, cited files, tokens and latency
 ```
 
 Type `quit` to leave. Policy answers end with `Source: <file>`, built from the agent's file search citations. If a model call fails or returns no answer, the customer gets a short apology pointing to the Help Centre and the chat continues. Logs are JSON lines in `logs/novamart.log`, with the conversation ID on every line and emails masked.
+
+## Order status
+
+The agent has one function tool, `get_order_status(order_id, email)`. The model only asks for it; our own loop in `chat.py` runs it through the allow-list dispatcher in `tools.py` and sends the JSON result back on the same conversation (at most 5 tool rounds per turn). The access rules live in code (`orders.py`), not in the prompt:
+
+- The order ID is uppercased and its spaces removed, then must be `ORD`, an optional hyphen and 5 digits (0–9), and is always rewritten as `ORD-12345`; so `ord-10422`, `ORD 10422` and `ORD10422` all work. The email is trimmed and lowercased. A malformed ID or a missing email is not looked up.
+- A matching ID and email return only the order ID, status, order date, delivery or estimated delivery date, item names, tracking number and a `total_over_500` flag computed in code. Never the email, prices or totals.
+- A wrong email and an unknown order return the same bytes, so nobody can find out which order IDs exist.
+- Trust state is a per-conversation `Session` object in code: the verified email and the failed-lookup count. After 3 failed lookups no more lookups run in that conversation, whatever the customer writes.
 
 ## Tests
 
@@ -47,7 +56,10 @@ Live checks need `az login` and a published agent (`uv run python -m novamart.se
 | `novamart/logging_setup.py` | JSON logging, conversation ID, email masking |
 | `novamart/setup_agent.py` | Creates the vector store and agent versions |
 | `novamart/replies.py` | Builds the reply and its `Source:` line from a response |
-| `novamart/chat.py` | CLI chat loop and `--debug` activity view |
+| `novamart/session.py` | Per-conversation trust state: verified email, failed lookups |
+| `novamart/orders.py` | Order lookup and access check; the only code that reads `orders.json` |
+| `novamart/tools.py` | Function tool definitions and the allow-list dispatcher |
+| `novamart/chat.py` | CLI chat loop, tool-call loop and `--debug` activity view |
 | `prompts/system_prompt.md` | The agent's instructions |
 | `prompts/CHANGELOG.md` | Every prompt change made because a check failed |
 | `data/knowledge/` | Policy documents: the only files uploaded to the vector store |

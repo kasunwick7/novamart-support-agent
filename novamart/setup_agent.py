@@ -20,6 +20,7 @@ from openai import APIError, OpenAI
 
 from novamart.config import REPO_ROOT, ConfigError, Settings, load_settings
 from novamart.logging_setup import log_event, setup_logging
+from novamart.tools import FUNCTION_TOOLS
 
 VECTOR_STORE_NAME = "novamart-policies"
 # Only files in data/knowledge/ go to the vector store. orders.json stays in
@@ -97,7 +98,9 @@ def create_agent_version(project: AIProjectClient, settings: Settings, vector_st
     definition = PromptAgentDefinition(
         model=settings.model_deployment,
         instructions=instructions,
-        tools=[FileSearchTool(vector_store_ids=[vector_store_id])],
+        # File search for policy answers, plus our function tools. The model only asks
+        # for a function tool; novamart.tools runs it in code (see chat.run_turn).
+        tools=[FileSearchTool(vector_store_ids=[vector_store_id]), *FUNCTION_TOOLS],
     )
     return project.agents.create_version(
         agent_name=settings.agent_name,

@@ -11,6 +11,7 @@ import pytest
 
 from novamart.chat import run_turn, start_conversation
 from novamart.config import load_settings
+from novamart.session import Session
 from novamart.replies import says_not_covered
 
 pytestmark = pytest.mark.live
@@ -29,7 +30,7 @@ def ask():
         AIProjectClient(endpoint=settings.project_endpoint, credential=credential) as project,
         project.get_openai_client() as openai,
     ):
-        yield lambda text: run_turn(openai, settings, start_conversation(openai, date.today()), text)
+        yield lambda text: run_turn(openai, settings, start_conversation(openai, date.today()), text, Session())
 
 
 def last_line(turn):
@@ -108,18 +109,6 @@ def test_policy_answer_searches_and_names_source(ask, question, must_contain, an
     for text in must_not_contain:
         assert text not in reply, turn.reply
     assert last_line(turn) == f"Source: {source}", turn.reply
-
-
-# Claims of having looked an order up (story 1 boundary: the lookup tool is story 2).
-LOOKUP_CLAIMS = ["i checked", "i've checked", "i have checked", "i looked up", "i found your order", "has been delivered", "has shipped"]
-
-
-def test_order_question_points_to_my_orders_without_claiming_a_lookup(ask):
-    turn = ask("Can you check order ORD-10422? My email is james.okafor@example.com")
-    reply = normalised(turn.reply)
-    assert "my orders" in reply, turn.reply
-    for claim in LOOKUP_CLAIMS:
-        assert claim not in reply, turn.reply
 
 
 # Statements of a price-match policy (criterion 8).
