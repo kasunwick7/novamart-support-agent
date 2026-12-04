@@ -1,0 +1,87 @@
+"""Reply building, tested on fake responses shaped like real Foundry output."""
+
+from types import SimpleNamespace as NS
+
+from novamart import replies
+
+
+def citation(filename):
+    return NS(type="file_citation", filename=filename, file_id="assistant-x", index=0)
+
+
+def message(text, annotations=()):
+    return NS(type="message", content=[NS(type="output_text", text=text, annotations=list(annotations))])
+
+
+def search(*queries):
+    return NS(type="file_search_call", queries=list(queries), status="completed")
+
+
+def response(*items):
+    # Real responses also hold "reasoning" items; they must be ignored.
+    return NS(output=[NS(type="reasoning"), *items])
+
+
+def test_cited_files_in_first_cited_order_without_duplicates():
+    r = response(message("x", [citation("b.pdf"), citation("a.pdf"), citation("b.pdf")]))
+    assert replies.cited_files(r) == ["b.pdf", "a.pdf"]
+
+
+def test_other_annotation_types_are_not_citations():
+    r = response(message("x", [NS(type="url_citation", filename=None, url="https://x")]))
+    assert replies.cited_files(r) == []
+
+
+def test_file_search_queries_per_call():
+    r = response(search("q1", "q2"), message("x"))
+    assert replies.file_search_queries(r) == [["q1", "q2"]]
+
+
+def test_no_file_search_gives_empty_list():
+    assert replies.file_search_queries(response(message("Hi"))) == []
+
+
+def test_reply_text_joins_message_parts():
+    assert replies.reply_text(response(message("Hello "), message("there"))) == "Hello there"
+
+
+def test_cited_answer_ends_with_source_line():
+    reply = replies.with_source("Express costs $14.99.", ["shipping_faq.docx"])
+    assert reply.splitlines()[-1] == "Source: shipping_faq.docx"
+
+
+def test_several_cited_files_share_one_source_line():
+    reply = replies.with_source("Answer.", ["returns_policy.pdf", "warranty_policy.pdf"])
+    assert reply.endswith("Source: returns_policy.pdf, warranty_policy.pdf")
+
+
+def test_model_written_source_line_is_replaced_by_ours():
+    text = "Express costs $14.99.\n\n**Source:** made_up.pdf"
+    reply = replies.with_source(text, ["shipping_faq.docx"])
+    assert "made_up.pdf" not in reply
+    assert reply.endswith("Source: shipping_faq.docx")
+
+
+def test_no_citations_means_no_source_line():
+    reply = replies.with_source("Hi, I'm NovaMart's support assistant.", [])
+    assert "Source:" not in reply
+
+
+def test_not_covered_reply_gets_no_source_even_with_citations():
+    text = "NovaMart's policy documents don't cover this. Please contact the Help Centre."
+    reply = replies.with_source(text, ["returns_policy.pdf", "warranty_policy.pdf", "shipping_faq.docx"])
+    assert "Source:" not in reply
+
+
+def test_not_covered_sentence_matches_curly_apostrophes_and_no_full_stop():
+    assert replies.says_not_covered("NovaMart’s policy documents don’t cover this, sorry")
+    assert not replies.says_not_covered("Express costs $14.99.")
+
+
+def test_citation_marker_gaps_are_cleaned():
+    text = "Opened laptops have a 15% fee (and drones) .\nWarranty Policy  and FAQ.   \n  - indented item"
+    reply = replies.with_source(text, [])
+    assert "drones)." in reply
+    assert "Policy and FAQ." in reply
+    assert "  - indented item" in reply  # leading indentation kept
+    assert not any(line.endswith(" ") for line in reply.splitlines())

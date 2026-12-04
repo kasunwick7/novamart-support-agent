@@ -1,0 +1,3 @@
+# Git must never convert line endings in documents: it would corrupt them.
+*.pdf binary
+*.docx binary

@@ -1,0 +1,11 @@
+# Local settings: endpoint and deployment name live here, never in git.
+.env
+
+# Python and uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime output
+logs/
