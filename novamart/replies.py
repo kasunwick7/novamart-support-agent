@@ -15,8 +15,13 @@ from typing import Any
 # question. Keep it in step with prompts/system_prompt.md.
 NOT_COVERED_SENTENCE = "NovaMart's policy documents don't cover this."
 
-# A line the model wrote itself, such as "Source: x.pdf" or "**Sources:** x.pdf".
-_MODEL_SOURCE_LINE = re.compile(r"^[ \t]*[*_]*sources?[*_]*[ \t]*:.*$\n?", re.IGNORECASE | re.MULTILINE)
+# A source line the model wrote itself, such as "Source: x.pdf", "**Sources used:** x.pdf"
+# or "References:", plus any bullet lines directly under it ("- x.pdf", "1. x.pdf").
+_MODEL_SOURCE_LINE = re.compile(
+    r"^[ \t]*[*_]*(?:sources?|references?|citations?)(?:[ \t]+used)?[*_]*[ \t]*:.*$"
+    r"(?:\n[ \t]*(?:[-*•]|\d+\.)[ \t].*$)*\n?",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 # Spaces or tabs left where a citation marker was removed: before punctuation,
 # or doubled inside a line ("Policy  and"). Indentation at a line start is kept.
@@ -55,8 +60,16 @@ def cited_files(response: Any) -> list[str]:
 
 
 def reply_text(response: Any) -> str:
-    """The model's reply text, all message parts joined."""
-    return "".join(getattr(part, "text", "") for part in _text_parts(response)).strip()
+    """The model's reply text: parts of one message joined directly, separate messages by a blank line."""
+    messages = [
+        "".join(
+            getattr(part, "text", "")
+            for part in (getattr(message, "content", None) or [])
+            if getattr(part, "type", None) == "output_text"
+        ).strip()
+        for message in _items(response, "message")
+    ]
+    return "\n\n".join(text for text in messages if text)
 
 
 def says_not_covered(text: str) -> bool:

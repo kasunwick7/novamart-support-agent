@@ -47,6 +47,16 @@ def test_blank_setting_counts_as_missing(tmp_path):
         load_settings(env_file)
 
 
+def test_unedited_placeholder_counts_as_missing(tmp_path):
+    env_file = write_env(
+        tmp_path,
+        "FOUNDRY_PROJECT_ENDPOINT=https://<your-resource>.services.ai.azure.com/api/projects/<your-project>\n"
+        "FOUNDRY_MODEL_DEPLOYMENT_NAME=m\n",
+    )
+    with pytest.raises(ConfigError, match="FOUNDRY_PROJECT_ENDPOINT.*placeholder"):
+        load_settings(env_file)
+
+
 def test_entry_point_exits_1_with_a_clear_message_when_config_is_missing(monkeypatch, tmp_path, capsys):
     from novamart import setup_agent
 

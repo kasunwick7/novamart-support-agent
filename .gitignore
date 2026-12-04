@@ -1,5 +1,8 @@
 # Local settings: endpoint and deployment name live here, never in git.
+# Any copy (.env.local, .env.prod) is ignored too; only the placeholder file is kept.
 .env
+.env.*
+!.env.example
 
 # Python and uv
 .venv/

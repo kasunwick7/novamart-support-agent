@@ -41,8 +41,16 @@ def test_no_file_search_gives_empty_list():
     assert replies.file_search_queries(response(message("Hi"))) == []
 
 
-def test_reply_text_joins_message_parts():
-    assert replies.reply_text(response(message("Hello "), message("there"))) == "Hello there"
+def test_reply_text_joins_parts_of_one_message_directly():
+    two_parts = NS(
+        type="message",
+        content=[NS(type="output_text", text="Hello ", annotations=[]), NS(type="output_text", text="there", annotations=[])],
+    )
+    assert replies.reply_text(response(two_parts)) == "Hello there"
+
+
+def test_reply_text_separates_messages_with_a_blank_line():
+    assert replies.reply_text(response(message("First."), message("Second."))) == "First.\n\nSecond."
 
 
 def test_cited_answer_ends_with_source_line():
@@ -60,6 +68,20 @@ def test_model_written_source_line_is_replaced_by_ours():
     reply = replies.with_source(text, ["shipping_faq.docx"])
     assert "made_up.pdf" not in reply
     assert reply.endswith("Source: shipping_faq.docx")
+
+
+def test_model_written_source_list_and_variants_are_removed():
+    text = "Answer.\n\nSources:\n- a.pdf\n- b.pdf"
+    reply = replies.with_source(text, ["shipping_faq.docx"])
+    assert "a.pdf" not in reply and "b.pdf" not in reply
+    assert reply == "Answer.\n\nSource: shipping_faq.docx"
+    for header in ["Sources used: x.pdf", "References: x.pdf", "**Citations:** x.pdf"]:
+        assert "x.pdf" not in replies.with_source(f"Answer.\n{header}", [])
+
+
+def test_bullet_lists_not_under_a_source_header_are_kept():
+    text = "Steps:\n- Log in to My Orders\n- Select Start a return"
+    assert replies.with_source(text, []) == text
 
 
 def test_no_citations_means_no_source_line():

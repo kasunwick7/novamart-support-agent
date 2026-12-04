@@ -11,20 +11,28 @@ before each reply.
 
 import argparse
 import sys
+import logging
 import time
 from dataclasses import dataclass
 from datetime import date
 
 from azure.ai.projects import AIProjectClient
-from azure.core.exceptions import ClientAuthenticationError
+from azure.core.exceptions import ClientAuthenticationError, HttpResponseError
 from azure.identity import DefaultAzureCredential
-from openai import OpenAI
+from openai import APIError, OpenAI
 
 from novamart import replies
 from novamart.config import ConfigError, Settings, load_settings
 from novamart.logging_setup import log_event, set_conversation_id, setup_logging
 
 EXIT_WORDS = {"quit", "exit", "bye"}
+
+# Minimal safety net until story 7 adds retries: the customer never sees a stack trace.
+FAILED_TURN_REPLY = "Sorry, something went wrong on our side. Please try again, or contact the NovaMart Help Centre."
+# The model returned no usable answer (cut off or empty); never show a Source line without an answer.
+NO_ANSWER_REPLY = (
+    "Sorry, I couldn't put together an answer to that. Please ask again, or contact the NovaMart Help Centre."
+)
 
 
 @dataclass
@@ -39,6 +47,8 @@ class Turn:
     reasoning_tokens: int
     latency_ms: int
     agent_version: str
+    status: str
+    source_shown: bool
 
 
 def start_conversation(openai: OpenAI, today: date) -> str:
@@ -66,9 +76,14 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
     latency_ms = round((time.perf_counter() - started) * 1000)
 
     cited = replies.cited_files(response)
+    text = replies.reply_text(response)
+    status = getattr(response, "status", None) or "completed"
+    # A cut-off or empty answer gets a fixed fallback with no Source line.
+    answered = status == "completed" and bool(text)
+    reply = replies.with_source(text, cited) if answered else NO_ANSWER_REPLY
     usage = response.usage
     turn = Turn(
-        reply=replies.with_source(replies.reply_text(response), cited),
+        reply=reply,
         file_search_queries=replies.file_search_queries(response),
         cited_files=cited,
         input_tokens=usage.input_tokens if usage else 0,
@@ -76,16 +91,25 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
         reasoning_tokens=usage.output_tokens_details.reasoning_tokens if usage else 0,
         latency_ms=latency_ms,
         agent_version=_agent_version(response),
+        status=status,
+        # with_source strips any model-written source line, so a last line starting
+        # "Source: " can only be the one our code added.
+        source_shown=reply.rsplit("\n", 1)[-1].startswith("Source: "),
     )
     log_event(
         "turn_completed",
+        level=logging.INFO if answered else logging.WARNING,
         response_id=response.id,
+        status=turn.status,
+        fallback=not answered,
         agent_version=turn.agent_version,
         latency_ms=turn.latency_ms,
         file_search_calls=len(turn.file_search_queries),
         cited_files=turn.cited_files,
+        source_shown=turn.source_shown,
         input_tokens=turn.input_tokens,
         output_tokens=turn.output_tokens,
+        reasoning_tokens=turn.reasoning_tokens,
     )
     return turn
 
@@ -121,7 +145,21 @@ def chat(openai: OpenAI, settings: Settings, debug: bool) -> None:
             continue
         if user_text.lower() in EXIT_WORDS:
             break
-        turn = run_turn(openai, settings, conversation_id, user_text)
+        try:
+            turn = run_turn(openai, settings, conversation_id, user_text)
+        except APIError as exc:
+            # Log the error type and HTTP status only: the message may echo customer text.
+            log_event(
+                "turn_failed",
+                level=logging.ERROR,
+                error=type(exc).__name__,
+                status_code=getattr(exc, "status_code", None),
+            )
+            print(f"\nNovaMart: {FAILED_TURN_REPLY}")
+            continue
+        except KeyboardInterrupt:
+            print()
+            break
         if debug:
             print_activity(turn)
         print(f"\nNovaMart: {turn.reply}")
@@ -136,8 +174,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Windows consoles and pipes default to an old code page that cannot print
     # characters such as curly quotes or arrows; replies are always UTF-8.
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stdin.reconfigure(encoding="utf-8")
+    # Only real text streams can be reconfigured (test harnesses swap them out).
+    for stream in (sys.stdout, sys.stdin):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
     setup_logging()
     try:
@@ -156,6 +196,14 @@ def main(argv: list[str] | None = None) -> int:
     except ClientAuthenticationError:
         print("Not signed in to Azure. Run: az login --tenant 3riveinterview.onmicrosoft.com", file=sys.stderr)
         return 1
+    except (APIError, HttpResponseError) as exc:
+        # Fails before the first turn, e.g. wrong endpoint or missing role on the project.
+        print(f"Could not start a conversation with the agent ({type(exc).__name__}). "
+              "Check FOUNDRY_PROJECT_ENDPOINT and your access to the project.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
     return 0
 
 

@@ -1,7 +1,39 @@
 import json
 import logging
 
-from novamart.logging_setup import JsonFormatter, mask_email, set_conversation_id
+import pytest
+
+from novamart.logging_setup import (
+    LOGGER_NAME,
+    JsonFormatter,
+    log_event,
+    mask_email,
+    set_conversation_id,
+    setup_logging,
+)
+
+
+@pytest.fixture
+def log_file(tmp_path):
+    """Point the novamart logger at a temp folder for one test, then restore it."""
+    logger = logging.getLogger(LOGGER_NAME)
+    saved = logger.handlers[:]
+    logger.handlers.clear()
+    setup_logging(tmp_path)
+    yield tmp_path / "novamart.log"
+    for handler in logger.handlers:
+        handler.close()
+    logger.handlers[:] = saved
+
+
+def test_log_event_writes_masked_json_fields_to_the_file(log_file):
+    set_conversation_id("conv_456")
+    log_event("lookup", latency_ms=5, email="james.okafor@example.com")
+    entry = json.loads(log_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert entry["event"] == "lookup"
+    assert entry["conversation_id"] == "conv_456"
+    assert entry["latency_ms"] == 5
+    assert entry["email"] == "j***@example.com"
 
 
 def test_mask_email_keeps_first_letter_and_domain():
@@ -11,6 +43,12 @@ def test_mask_email_keeps_first_letter_and_domain():
 def test_mask_email_masks_every_address_in_text():
     text = "from a.b@x.co to someone.else@example.com"
     assert mask_email(text) == "from a***@x.co to s***@example.com"
+
+
+def test_mask_email_handles_non_ascii_and_apostrophes():
+    assert mask_email("josé@example.com") == "j***@example.com"
+    assert mask_email("o'brien@example.com") == "o***@example.com"
+    assert mask_email("mü.ller@exämple.de") == "m***@exämple.de"
 
 
 def test_mask_email_leaves_text_without_emails_alone():

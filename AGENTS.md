@@ -17,7 +17,7 @@ Customer support agent for NovaMart, a fictional electronics store, on Microsoft
 ## Where things are
 
 - Before starting a build step, read its entry and the decisions table in `../docs/PLAN.md`.
-- Policy documents, orders and test questions: `../data/`.
+- Originals of policy documents, orders and test inputs: `../data/`. In this repo: policy documents in `data/knowledge/` (the only folder uploaded to the vector store), orders in `data/orders.json` (never uploaded), test inputs in `evals/inputs/`.
 
 ## Running and verifying
 

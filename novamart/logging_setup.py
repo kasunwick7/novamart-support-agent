@@ -20,7 +20,11 @@ LOGGER_NAME = "novamart"
 _conversation_id: ContextVar[str] = ContextVar("conversation_id", default="-")
 
 # First character of the local part is kept, the rest replaced: j***@example.com
-_EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+# Deny-list on purpose: any character except whitespace and address delimiters
+# counts as part of the address, so unusual addresses (josé@, o'brien@) are still
+# masked. Over-masking a little is safe; missing an address is not.
+_LOCAL = r"[^\s@\"<>(),;:\[\]]"
+_EMAIL_RE = re.compile(rf"({_LOCAL}){_LOCAL}*@([\w-]+(?:\.[\w-]+)+)")
 
 
 def mask_email(text: str) -> str:

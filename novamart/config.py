@@ -33,6 +33,8 @@ def _required(name: str) -> str:
         raise ConfigError(
             f"Missing setting {name}. Copy .env.example to .env and fill it in."
         )
+    if "<" in value and ">" in value:
+        raise ConfigError(f"Setting {name} still holds the .env.example placeholder. Fill in your own value.")
     return value
 
 

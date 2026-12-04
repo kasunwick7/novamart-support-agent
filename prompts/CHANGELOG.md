@@ -4,6 +4,8 @@ Every change to `system_prompt.md` made because an evaluation case failed is rec
 
 Each entry: date, the failed case, what changed in the prompt, the agent version, and the result after the change.
 
+Note: agent version 7 (2026-12-04) has the same prompt text as version 6. It only adds `prompt_sha256` metadata (`b135f74093cb`), so every version from 7 on names the exact prompt it runs.
+
 ## 2026-12-04 — agent version 6
 - Failed case: new live test `test_partly_covered_question_keeps_the_source_of_the_covered_part` ("How much is express shipping, and do you price match other stores?") on version 5. The agent answered $14.99 / 1–2 days but used the exact "not covered" sentence for price matching, so the shipping source was dropped.
 - Change: the partial-answer rule now says never to use the exact sentence in a reply that also answers from the documents, with a worked example for this question.
