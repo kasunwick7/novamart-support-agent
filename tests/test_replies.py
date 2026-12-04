@@ -125,3 +125,11 @@ def test_citation_marker_gaps_are_cleaned():
     assert "Policy and FAQ." in reply
     assert "  - indented item" in reply  # leading indentation kept
     assert not any(line.endswith(" ") for line in reply.splitlines())
+
+
+def test_failed_file_searches_counts_only_failed_calls():
+    failed = NS(type="file_search_call", queries=["a"], status="failed")
+    resp = response(search("x"), failed, failed, message("text"))
+    assert replies.failed_file_searches(resp) == 2
+    assert replies.failed_file_searches(response(search("x"), message("text"))) == 0
+    assert replies.failed_file_searches(NS(output=None)) == 0

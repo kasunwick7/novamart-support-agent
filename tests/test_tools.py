@@ -1,6 +1,7 @@
 """The tool dispatcher: allow-list, argument parsing, JSON results, both tools. No model calls."""
 
 import json
+import threading
 
 import pytest
 
@@ -112,30 +113,38 @@ def test_a_crashing_tool_returns_json_not_a_stack_trace(monkeypatch):
     assert "disk on fire" not in out and "Traceback" not in out
 
 
-def test_tool_call_is_logged_without_the_email(tmp_path, monkeypatch):
-    import logging
+def test_order_lookup_log_line_shows_the_email_masked(logged):
+    call("get_order_status", {"order_id": "ORD-10422", "email": JAMES})
+    events, text = logged()
+    [entry] = [e for e in events if e["event"] == "tool_called"]
+    assert (entry["tool"], entry["result"], entry["order_id"]) == ("get_order_status", "ok", "ORD-10422")
+    assert entry["email"] == "j***@example.com"
+    assert JAMES not in text and "okafor" not in text
 
-    from novamart.logging_setup import JsonFormatter, LOGGER_NAME
 
-    log_file = tmp_path / "t.log"
-    handler = logging.FileHandler(log_file, encoding="utf-8")
-    handler.setFormatter(JsonFormatter())
-    logger = logging.getLogger(LOGGER_NAME)
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
+def test_a_hanging_tool_times_out_with_json(monkeypatch, logged):
+    release = threading.Event()
+
+    def stuck(args, session):
+        release.wait(5)  # stands in for a handler that never returns
+        return {"ok": True}
+
+    monkeypatch.setattr(tools, "TOOL_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setitem(tools.HANDLERS, "get_order_status", stuck)
     try:
-        call("get_order_status", {"order_id": "ORD-10422", "email": JAMES})
+        out, _ = call("get_order_status", {"order_id": "ORD-10422", "email": JAMES})
     finally:
-        logger.removeHandler(handler)
-        handler.close()
-    entry = json.loads(log_file.read_text(encoding="utf-8").strip().splitlines()[-1])
-    assert (entry["event"], entry["tool"], entry["result"], entry["order_id"]) == (
-        "tool_called",
-        "get_order_status",
-        "ok",
-        "ORD-10422",
-    )
-    assert "okafor" not in json.dumps(entry)
+        release.set()  # let the background thread finish
+    assert json.loads(out) == tools.TOOL_TIMEOUT
+    assert "Traceback" not in out
+    events, _ = logged()
+    assert [e["result"] for e in events if e["event"] == "tool_called"] == ["tool_timeout"]
+
+
+def test_a_quick_tool_is_not_affected_by_the_time_limit():
+    out, session = call("get_order_status", {"order_id": "ORD-10422", "email": JAMES})
+    assert json.loads(out)["ok"] is True
+    assert session.order_lookups == 1
 
 
 def test_definition_is_strict_with_both_arguments_required():

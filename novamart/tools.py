@@ -7,15 +7,18 @@ loop hands that to dispatch(), which:
 - parses the arguments itself (they are untrusted model output) and checks them
   against the tool's own schema: exact keys, text only, length limits;
 - turns any failure into a JSON error, never a stack trace;
+- stops waiting for a handler after TOOL_TIMEOUT_SECONDS (story 7);
 - returns JSON with sorted keys, so equal results are byte-identical.
 
 Two tools: get_order_status (story 2) and escalate_to_human (story 3). Adding a
 tool means one definition in FUNCTION_TOOLS and one handler in HANDLERS.
 """
 
+import contextvars
 import functools
 import json
 import logging
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -123,11 +126,60 @@ def _escalate_to_human(args: dict[str, Any], session: Session) -> dict[str, Any]
     )
 
 
+Handler = Callable[[dict[str, Any], Session], dict[str, Any]]
+
 # The allow-list: tool name -> handler(arguments, session). Nothing else can run.
-HANDLERS: dict[str, Callable[[dict[str, Any], Session], dict[str, Any]]] = {
+HANDLERS: dict[str, Handler] = {
     "get_order_status": _get_order_status,
     "escalate_to_human": _escalate_to_human,
 }
+
+
+# Both tools read or append a local file in milliseconds; 5 s means something is stuck.
+TOOL_TIMEOUT_SECONDS = 5.0
+TOOL_TIMEOUT = {
+    "ok": False,
+    "error": "tool_timeout",
+    "message": "The tool took too long to answer. Apologise and suggest the Help Centre.",
+}
+TOOL_FAILED = {"ok": False, "error": "tool_failed", "message": "The tool failed. Apologise and suggest the Help Centre."}
+
+
+class ToolTimedOut(Exception):
+    """The handler was still running when the time limit ran out."""
+
+
+def run_with_timeout(handler: Handler, args: dict[str, Any], session: Session) -> dict[str, Any]:
+    """Run a handler, waiting at most TOOL_TIMEOUT_SECONDS for it.
+
+    The handler runs in its own thread so the chat can stop waiting. Python cannot
+    stop a thread, so a stuck handler keeps running in the background (daemon=True:
+    it never keeps the program from exiting) and may still change the Session or
+    write an escalation after the model was told it timed out. Both tools finish in
+    milliseconds, so this is a backstop for responsiveness, not cancellation (README,
+    Reliability). A handler's own exception is raised here as if it had been called directly.
+
+    A new thread starts with empty context variables, which would lose the
+    conversation ID that log lines and escalations carry; so the handler runs in a
+    copy of the caller's context.
+    """
+    outcome: dict[str, Any] = {}
+    context = contextvars.copy_context()
+
+    def work() -> None:
+        try:
+            outcome["result"] = handler(args, session)
+        except Exception as exc:  # handed to the waiting thread below
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=context.run, args=(work,), name="tool-handler", daemon=True)
+    worker.start()
+    worker.join(TOOL_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        raise ToolTimedOut
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
 
 
 def to_json(result: dict[str, Any]) -> str:
@@ -155,20 +207,26 @@ def dispatch(name: str, arguments_json: str, session: Session) -> str:
             result = invalid
         else:
             checked_args = args
+            # Tools are not retried (author decision): a timeout or crash goes back to
+            # the model as JSON, and the model apologises and suggests the Help Centre.
             try:
-                result = handler(args, session)
+                result = run_with_timeout(handler, args, session)
+            except ToolTimedOut:
+                result = TOOL_TIMEOUT
             except Exception as exc:  # a tool must never crash the chat or show a stack trace
                 log_event("tool_failed", level=logging.ERROR, tool=name, error=type(exc).__name__)
-                result = {"ok": False, "error": "tool_failed", "message": "The tool failed. Apologise and suggest the Help Centre."}
+                result = TOOL_FAILED
 
-    # The order ID and escalation reason are safe to log, and only after validation
-    # (short text). The email and the escalation summary (customer text) are not
-    # logged here at all; masking is a second guard.
+    # Logged only after validation (short text): the order ID, the escalation reason,
+    # and the email, which JsonFormatter masks on the finished line (j***@example.com),
+    # so a lookup can be matched to a customer without storing the address. The
+    # escalation summary (free customer text) is never logged here.
     log_event(
         "tool_called",
         tool=name,
         result="ok" if result.get("ok") else result.get("error"),
         order_id=checked_args.get("order_id"),
+        email=checked_args.get("email"),
         # Only a valid category: anything else is untrusted model text.
         reason=checked_args.get("reason") if checked_args.get("reason") in escalations.REASONS else None,
         order_lookups=session.order_lookups,

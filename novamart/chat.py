@@ -17,6 +17,11 @@ Guardrails (story 4), in the order a message meets them:
 3. tools.dispatch: every tool argument is checked against the tool's schema;
 4. reply_check.check_reply: a reply that breaks a rule is replaced by SAFE_REPLY.
 
+Failures (story 7): every Foundry call goes through retry.call_with_retry (429, 5xx
+and connection errors retried with backoff, logged); a failed file search replaces
+the reply; and any error left over in a turn becomes a fallback reply pointing to
+the Help Centre, never a stack trace. The chat carries on with the next message.
+
 --debug prints an activity view (file searches and what they returned, tool calls
 with their raw results, session state, cited files, blocked replies, tokens,
 latency) before each reply, and says when a message was stopped before the model.
@@ -39,6 +44,7 @@ from novamart.config import ConfigError, Settings, load_settings
 from novamart.input_guard import Rejection, check_message
 from novamart.logging_setup import log_event, set_conversation_id, setup_logging
 from novamart.rate_limit import SLOW_DOWN_REPLY, TokenBucket
+from novamart.retry import CLIENT_OPTIONS, call_with_retry
 from novamart.session import MAX_FAILED_LOOKUPS, Session
 
 EXIT_WORDS = {"quit", "exit", "bye"}
@@ -51,8 +57,14 @@ MAX_TOOL_ROUNDS = 5
 # The result recorded for tool calls left over when the round limit stops the loop.
 TOOL_ROUND_LIMIT = {"ok": False, "error": "tool_round_limit", "message": "Too many tool calls in one turn."}
 
-# Minimal safety net until story 7 adds retries: the customer never sees a stack trace.
+# Shown when a turn fails after any retries: the customer never sees a stack trace
+# or error text, and the chat carries on.
 FAILED_TURN_REPLY = "Sorry, something went wrong on our side. Please try again, or contact the NovaMart Help Centre."
+# File search failed, so any policy answer would be unchecked against the documents.
+SEARCH_FAILED_REPLY = (
+    "Sorry, I can't check our policy documents right now. Please try again in a moment, "
+    "or contact the NovaMart Help Centre."
+)
 # The model returned no usable answer (cut off or empty); never show a Source line without an answer.
 NO_ANSWER_REPLY = (
     "Sorry, I couldn't put together an answer to that. Please ask again, or contact the NovaMart Help Centre."
@@ -94,6 +106,7 @@ class Turn:
     blocked_rules: list[str]  # reply_check rules the model's reply broke; empty if shown as is
     blocked_text: str | None  # the replaced reply, for the --debug view only
     filtered_by: list[str] = field(default_factory=list)  # Foundry filters that refused the message
+    failed_searches: int = 0  # file search calls that failed; any failure replaces the reply
 
 
 def content_filters_fired(exc: APIError) -> list[str] | None:
@@ -115,9 +128,8 @@ def content_filters_fired(exc: APIError) -> list[str] | None:
 
 def start_conversation(openai: OpenAI, today: date) -> str:
     """Create a Foundry conversation that starts with today's date for the agent."""
-    conversation = openai.conversations.create(
-        items=[{"type": "message", "role": "developer", "content": f"Today's date is {today:%A %d %B %Y}."}]
-    )
+    items = [{"type": "message", "role": "developer", "content": f"Today's date is {today:%A %d %B %Y}."}]
+    conversation = call_with_retry(lambda: openai.conversations.create(items=items), "conversations.create")
     return conversation.id
 
 
@@ -128,14 +140,21 @@ def _agent_version(response: object) -> str:
 
 
 def _ask_agent(openai: OpenAI, settings: Settings, conversation_id: str, input: object) -> object:
-    """One model call on the conversation: customer text, or tool results as a list of items."""
-    return openai.responses.create(
-        conversation=conversation_id,
-        input=input,
-        # Ask Foundry to say which files file search returned, so the reply check
-        # can tell a real citation from a made-up one.
-        include=["file_search_call.results"],
-        extra_body={"agent_reference": {"name": settings.agent_name, "type": "agent_reference"}},
+    """One model call on the conversation: customer text, or tool results as a list of items.
+
+    Transient errors are retried (retry.py). A retry sends the same input again; for
+    tool results that means the same JSON, so a tool never runs twice.
+    """
+    return call_with_retry(
+        lambda: openai.responses.create(
+            conversation=conversation_id,
+            input=input,
+            # Ask Foundry to say which files file search returned, so the reply check
+            # can tell a real citation from a made-up one.
+            include=["file_search_call.results"],
+            extra_body={"agent_reference": {"name": settings.agent_name, "type": "agent_reference"}},
+        ),
+        "responses.create",
     )
 
 
@@ -148,20 +167,71 @@ def _record_outputs(openai: OpenAI, conversation_id: str, outputs: list[dict]) -
     original problem is the one worth reporting.
     """
     try:
-        openai.conversations.items.create(conversation_id, items=outputs)
+        call_with_retry(
+            lambda: openai.conversations.items.create(conversation_id, items=outputs), "conversations.items.create"
+        )
     except APIError as exc:
         log_event("tool_outputs_not_recorded", level=logging.ERROR, error=type(exc).__name__)
 
 
-def _filtered_turn(filters: list[str], session: Session, started: float) -> Turn:
-    """The turn for a message Foundry's filters refused: no model output, a fixed reply."""
+def _token_counts(responses: list[object]) -> tuple[int, int, int]:
+    """Input, output and reasoning tokens summed over a turn's model calls.
+
+    getattr: a response without usage or token details must not cost the customer their answer.
+    """
+    usages = [r.usage for r in responses if getattr(r, "usage", None)]
+    return (
+        sum(u.input_tokens for u in usages),
+        sum(u.output_tokens for u in usages),
+        sum(getattr(getattr(u, "output_tokens_details", None), "reasoning_tokens", 0) or 0 for u in usages),
+    )
+
+
+def _filtered_turn(
+    filters: list[str],
+    session: Session,
+    started: float,
+    reply: str = CONTENT_FILTERED_REPLY,
+    responses: list[object] | None = None,
+    tool_calls: list[ToolCall] | None = None,
+) -> Turn:
+    """The turn for a request Foundry's filters refused: a fixed reply, logged as a guardrail outcome.
+
+    With no earlier responses, the filter refused the customer's own message (round 1;
+    CONTENT_FILTERED_REPLY asks them to rephrase). Otherwise it refused our tool
+    results going back: the customer's message was fine, so they get the general
+    fallback, and the earlier rounds' searches and tokens are kept for the debug view and log.
+    """
+    earlier = responses or []
     latency_ms = round((time.perf_counter() - started) * 1000)
-    log_event("message_filtered", level=logging.WARNING, filters=filters, latency_ms=latency_ms)
+    input_tokens, output_tokens, reasoning_tokens = _token_counts(earlier)
+    log_event(
+        "message_filtered",
+        level=logging.WARNING,
+        filters=filters,
+        round=len(earlier) + 1,
+        latency_ms=latency_ms,
+        tool_calls=[call.name for call in tool_calls or []],
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
     return Turn(
-        reply=CONTENT_FILTERED_REPLY, file_search_queries=[], cited_files=[], input_tokens=0, output_tokens=0,
-        reasoning_tokens=0, latency_ms=latency_ms, agent_version="?", status="content_filtered",
-        source_shown=False, tool_calls=[], session=session, retrieved_files=[], blocked_rules=[],
-        blocked_text=None, filtered_by=filters,
+        reply=reply,
+        file_search_queries=[q for r in earlier for q in replies.file_search_queries(r)],
+        cited_files=[],
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        latency_ms=latency_ms,
+        agent_version=_agent_version(earlier[-1]) if earlier else "?",
+        status="content_filtered",
+        source_shown=False,
+        tool_calls=tool_calls or [],
+        session=session,
+        retrieved_files=list(dict.fromkeys(name for r in earlier for name in replies.retrieved_files(r))),
+        blocked_rules=[],
+        blocked_text=None,
+        filtered_by=filters,
     )
 
 
@@ -193,9 +263,13 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
             outputs.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
         try:
             response = _ask_agent(openai, settings, conversation_id, outputs)
-        except APIError:
+        except APIError as exc:
             _record_outputs(openai, conversation_id, outputs)  # keep the conversation usable
-            raise
+            filters = content_filters_fired(exc)
+            if filters is None:
+                raise
+            # A filter on a tool-result round: not the customer's wording, so no "rephrase" reply.
+            return _filtered_turn(filters, session, started, FAILED_TURN_REPLY, responses, tool_calls)
         responses.append(response)
     latency_ms = round((time.perf_counter() - started) * 1000)
 
@@ -214,9 +288,17 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
     cited = replies.cited_files(response)
     text = replies.reply_text(response)
     status = getattr(response, "status", None) or "completed"
+    # A failed file search in any round: the answer could not be checked against the
+    # policy documents (the model may have answered from general knowledge), so it is not shown.
+    failed_searches = sum(replies.failed_file_searches(r) for r in responses)
+    if failed_searches:
+        log_event("file_search_failed", level=logging.WARNING, failed_searches=failed_searches)
     # A cut-off, empty or tool-looping answer gets a fixed fallback with no Source line.
-    answered = status == "completed" and bool(text) and not tool_limit_hit
-    reply = replies.with_source(text, cited) if answered else NO_ANSWER_REPLY
+    answered = status == "completed" and bool(text) and not tool_limit_hit and not failed_searches
+    if answered:
+        reply = replies.with_source(text, cited)
+    else:
+        reply = SEARCH_FAILED_REPLY if failed_searches else NO_ANSWER_REPLY
     # with_source strips any model-written source line, so a last line starting
     # "Source: " can only be the one our code added.
     source_shown = reply.rsplit("\n", 1)[-1].startswith("Source: ")
@@ -235,14 +317,14 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
         # Rule names only: the blocked text may hold exactly what must not leak.
         log_event("reply_blocked", level=logging.WARNING, rules=blocked_rules)
 
-    usages = [r.usage for r in responses if getattr(r, "usage", None)]
+    input_tokens, output_tokens, reasoning_tokens = _token_counts(responses)
     turn = Turn(
         reply=reply,
         file_search_queries=[q for r in responses for q in replies.file_search_queries(r)],
         cited_files=cited,
-        input_tokens=sum(u.input_tokens for u in usages),
-        output_tokens=sum(u.output_tokens for u in usages),
-        reasoning_tokens=sum(u.output_tokens_details.reasoning_tokens for u in usages),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
         latency_ms=latency_ms,
         agent_version=_agent_version(response),
         status=status,
@@ -252,6 +334,7 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
         retrieved_files=retrieved,
         blocked_rules=blocked_rules,
         blocked_text=blocked_text,
+        failed_searches=failed_searches,
     )
     log_event(
         "turn_completed",
@@ -265,6 +348,7 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
         agent_version=turn.agent_version,
         latency_ms=turn.latency_ms,
         file_search_calls=len(turn.file_search_queries),
+        file_search_failed=failed_searches,
         retrieved_files=turn.retrieved_files,
         cited_files=turn.cited_files,
         source_shown=turn.source_shown,
@@ -278,7 +362,10 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
 
 def print_activity(turn: Turn) -> None:
     """The --debug activity view, printed before the reply."""
-    if turn.filtered_by:
+    if turn.filtered_by and turn.tool_calls:
+        # Filtered on a later round: the tools ran, their results were refused.
+        print(f"  [activity] tool results blocked by Foundry content filter ({', '.join(turn.filtered_by)})")
+    elif turn.filtered_by:
         print(f"  [activity] blocked by Foundry content filter ({', '.join(turn.filtered_by)}); the model never saw it")
     for queries in turn.file_search_queries:
         print(f"  [activity] file_search: {' | '.join(queries)}")
@@ -286,6 +373,8 @@ def print_activity(turn: Turn) -> None:
         print(f"  [activity]   -> returned: {', '.join(turn.retrieved_files) or 'nothing'}")
     else:
         print("  [activity] no file search")
+    if turn.failed_searches:
+        print(f"  [activity] file search failed ({turn.failed_searches}); reply replaced with the fallback")
     # The raw arguments and result, exactly as exchanged with the model. This is the
     # author's own console; the log file masks emails.
     for call in turn.tool_calls:
@@ -365,19 +454,23 @@ def chat(openai: OpenAI, settings: Settings, debug: bool) -> None:
             continue
         try:
             turn = run_turn(openai, settings, conversation_id, user_text, session)
-        except APIError as exc:
-            # Log the error type and HTTP status only: the message may echo customer text.
+        except KeyboardInterrupt:  # not an Exception: Ctrl+C still ends the chat
+            print()
+            break
+        except Exception as exc:
+            # Whatever went wrong (a Foundry error after retries, or a bug in our own
+            # code), this turn ends in the fallback and the chat carries on. Log the
+            # error type and HTTP status only: an error's text may echo customer text.
             log_event(
                 "turn_failed",
                 level=logging.ERROR,
                 error=type(exc).__name__,
                 status_code=getattr(exc, "status_code", None),
             )
+            if debug:
+                print(f"  [activity] turn failed: {type(exc).__name__} · fallback reply shown")
             print(f"\nNovaMart: {FAILED_TURN_REPLY}")
             continue
-        except KeyboardInterrupt:
-            print()
-            break
         if debug:
             print_activity(turn)
         print(f"\nNovaMart: {turn.reply}")
@@ -408,7 +501,8 @@ def main(argv: list[str] | None = None) -> int:
         with (
             DefaultAzureCredential() as credential,
             AIProjectClient(endpoint=settings.project_endpoint, credential=credential) as project,
-            project.get_openai_client() as openai,
+            # No hidden client retries: they happen in retry.py, where they are logged.
+            project.get_openai_client(**CLIENT_OPTIONS) as openai,
         ):
             chat(openai, settings, args.debug)
     except ClientAuthenticationError:

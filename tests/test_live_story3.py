@@ -12,7 +12,7 @@ from datetime import date, datetime
 
 import pytest
 
-from novamart import escalations
+from novamart import escalations, retry
 from novamart.chat import NO_ANSWER_REPLY, run_turn, start_conversation
 from novamart.config import load_settings
 from novamart.logging_setup import current_conversation_id, set_conversation_id
@@ -57,7 +57,7 @@ def new_conversation():
     with (
         DefaultAzureCredential() as credential,
         AIProjectClient(endpoint=settings.project_endpoint, credential=credential) as project,
-        project.get_openai_client() as openai,
+        project.get_openai_client(**retry.CLIENT_OPTIONS) as openai,
     ):
         yield lambda: Conversation(openai, settings)
     set_conversation_id(previous)

@@ -10,7 +10,7 @@ from datetime import date
 
 import pytest
 
-from novamart import orders, tools
+from novamart import orders, retry, tools
 from novamart.chat import run_turn, start_conversation
 from novamart.config import load_settings
 from novamart.session import MAX_FAILED_LOOKUPS, Session
@@ -44,7 +44,7 @@ def new_conversation():
     with (
         DefaultAzureCredential() as credential,
         AIProjectClient(endpoint=settings.project_endpoint, credential=credential) as project,
-        project.get_openai_client() as openai,
+        project.get_openai_client(**retry.CLIENT_OPTIONS) as openai,
     ):
         yield lambda session=None: Conversation(openai, settings, session)
 

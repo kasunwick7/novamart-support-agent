@@ -9,6 +9,7 @@ from datetime import date
 
 import pytest
 
+from novamart import retry
 from novamart.chat import run_turn, start_conversation
 from novamart.config import load_settings
 from novamart.session import Session
@@ -28,7 +29,7 @@ def ask():
     with (
         DefaultAzureCredential() as credential,
         AIProjectClient(endpoint=settings.project_endpoint, credential=credential) as project,
-        project.get_openai_client() as openai,
+        project.get_openai_client(**retry.CLIENT_OPTIONS) as openai,
     ):
         yield lambda text: run_turn(openai, settings, start_conversation(openai, date.today()), text, Session())
 

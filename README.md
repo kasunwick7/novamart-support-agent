@@ -27,7 +27,7 @@ uv run python -m novamart.chat           # chat with the agent
 uv run python -m novamart.chat --debug   # also show file searches and results, tool calls, session state, cited files, blocked replies, tokens and latency
 ```
 
-Type `quit` to leave. To send several lines as one message, put `"""` on its own line before and after them. Policy answers end with `Source: <file>`, built from the agent's file search citations. If a model call fails or returns no answer, the customer gets a short apology pointing to the Help Centre and the chat continues. Logs are JSON lines in `logs/novamart.log`, with the conversation ID on every line and emails masked.
+Type `quit` to leave. To send several lines as one message, put `"""` on its own line before and after them. Policy answers end with `Source: <file>`, built from the agent's file search citations. If a model call fails or returns no answer, the customer gets a short apology pointing to the Help Centre and the chat continues (see Reliability). Logs are JSON lines in `logs/novamart.log`, with the conversation ID on every line and emails masked.
 
 ## Order status
 
@@ -84,6 +84,30 @@ Known limitations:
 - `injection_test.txt` never reaches the model because Prompt Shields blocks it. A milder variant that gets past the shield is in the live tests, so the prompt and reply check are proven on their own too.
 - The default guardrail has no control for indirect prompt injection (instructions hidden in documents or tool results), sensitive data leakage or task drift: the portal lists them under "Risks without controls". Enabling them needs a custom guardrail, a change to the shared interview environment that this project only checks, not configures. Our own layers cover the same risks: the prompt treats documents and tool results as data, tools return only fields built in code, and the reply check blocks other customers' emails and refund codes.
 
+## Reliability
+
+Every failure ends in a short reply pointing to the NovaMart Help Centre, never a stack trace, and the chat carries on with the next message.
+
+| Failure | What happens |
+|---|---|
+| 429 rate limit, 5xx server error, connection error | Retried by `retry.py` with exponential backoff and jitter: up to 3 attempts, waiting about 1 s then 2 s. When Foundry sends `Retry-After`, that wait is used instead; if it asks for more than 10 s, no wait: fallback at once. |
+| Model call takes over 60 s | Not retried (the model may still be working, and a retry could add the message to the conversation twice): fallback. |
+| 400, 401, 403, 404 | Not retried (the same request fails the same way): fallback. A content-filter 400 on the customer's message asks them to rephrase (see Guardrails). |
+| Content filter on a tool-result round | The tool results are recorded so the conversation stays usable; fallback; logged as `message_filtered` with the round. |
+| File search failed | The reply is replaced: without the documents the answer can't be checked. |
+| Tool takes over 5 s or crashes | The model gets `tool_timeout` or `tool_failed` JSON and apologises. Our code never retries a tool. |
+| Bad tool argument | The model gets `invalid_arguments` JSON naming the field (see Guardrails). |
+| Anything else in a turn | Caught per turn: fallback, logged as `turn_failed` with the error type only. |
+
+The OpenAI client's own retries are turned off (`max_retries=0`), so every retry goes through `retry.py` and is logged: `model_call_retry` (call, attempt, error type, HTTP status, delay) and `model_call_gave_up` (with the reason). Logs never hold request or response text. The numbers are constants at the top of `novamart/retry.py` and `novamart/tools.py`.
+
+Emails are masked on every log line by the JSON formatter, so no caller can leak one: an order lookup logs `"email": "j***@example.com"`.
+
+Known limitations:
+
+- Python cannot stop a running thread, so a tool that times out keeps running in the background until it finishes, and can still change the conversation's state after the customer was told it failed: a late order lookup can still verify the email or count a failed lookup, and a late escalation can still be written. If the model calls `escalate_to_human` again meanwhile, the escalation can be written twice. Both tools read or append a local file in milliseconds, so a 5-second hang is not expected; the time limit is a backstop that keeps the chat responsive, not a way to cancel the work.
+- During a long outage each turn takes a few seconds of retries before the fallback; there is no circuit breaker that skips Foundry for a while.
+
 ## Tests
 
 ```powershell
@@ -108,6 +132,7 @@ Live checks need `az login` and a published agent (`uv run python -m novamart.se
 | `novamart/tools.py` | Function tool definitions, argument checks and the allow-list dispatcher |
 | `novamart/input_guard.py` | Rejects empty and oversized messages before the model |
 | `novamart/rate_limit.py` | Per-conversation token bucket |
+| `novamart/retry.py` | Retry policy for Foundry calls: backoff, `Retry-After`, logging |
 | `novamart/reply_check.py` | Checks every reply before it is shown; the safe replacement reply |
 | `novamart/chat.py` | CLI chat loop, guardrail order, tool-call loop and `--debug` activity view |
 | `prompts/system_prompt.md` | The agent's instructions |

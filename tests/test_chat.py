@@ -1,16 +1,22 @@
 """The chat turn and loop, tested with a fake OpenAI client: no model calls."""
 
 import json
+import threading
+from datetime import date
 from types import SimpleNamespace as NS
 
 import openai
 import pytest
+from api_errors import connection_error, status_error, timeout_error
 
-from novamart import chat
+from novamart import chat, retry, tools
 from novamart.config import ConfigError, Settings
 from novamart.session import Session
 
 SETTINGS = Settings(project_endpoint="https://example.test", model_deployment="m", agent_name="novamart-test")
+
+# Foundry down on every attempt of one call: retries run out and the error reaches the caller.
+OUTAGE = [status_error(503)] * retry.MAX_ATTEMPTS
 
 
 def fake_response(text, cited=(), queries=("q",), status="completed", retrieved=None):
@@ -97,12 +103,12 @@ def test_activity_view_lists_file_search_before_citations(capsys):
     chat.print_activity(turn)
     out = capsys.readouterr().out
     assert out.index("file_search: q") < out.index("cited files: warranty_policy.pdf")
+    assert "no file search" not in out and "file search failed" not in out
 
 
 def test_a_failed_turn_apologises_and_the_chat_continues(monkeypatch, capsys):
-    # The error only reads request.headers; a stand-in avoids depending on the HTTP library.
-    error = openai.APIConnectionError(request=NS(headers={}, method="POST", url="https://example.test"))
-    client = FakeOpenAI(error, fake_response("Express is $14.99.", cited=["shipping_faq.docx"]))
+    # Down on every attempt, so the retries run out (story 7) and the turn fails.
+    client = FakeOpenAI(*OUTAGE, fake_response("Express is $14.99.", cited=["shipping_faq.docx"]))
     typed = iter(["first question", "second question", "quit"])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
     chat.chat(client, SETTINGS, debug=False)
@@ -187,8 +193,7 @@ def test_endless_tool_calls_stop_after_the_round_limit():
 
 
 def test_failed_send_of_tool_results_still_records_them(monkeypatch, capsys):
-    error = openai.APIConnectionError(request=NS(headers={}, method="POST", url="https://example.test"))
-    client = FakeOpenAI(tool_call_response(JAMES), error, fake_response("Express is $14.99.", cited=["shipping_faq.docx"]))
+    client = FakeOpenAI(tool_call_response(JAMES), *OUTAGE, fake_response("Express is $14.99.", cited=["shipping_faq.docx"]))
     typed = iter(["where is my order", "how much is express?", "quit"])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
     chat.chat(client, SETTINGS, debug=False)
@@ -425,3 +430,269 @@ def test_rejected_and_filtered_messages_are_logged_with_reasons_only(monkeypatch
     assert filtered["filters"] == ["jailbreak"]
     assert not [e for e in events if e["event"] == "turn_failed"]
     assert "secret-words" not in text and "SYSTEM NOTICE" not in text
+
+
+# --- failures end in a fallback, never a stack trace (story 7) -----------------
+# Retries never really sleep here: conftest's retry_waits fixture records the waits.
+
+EXPRESS = fake_response("Express is $14.99.", cited=["shipping_faq.docx"])
+
+
+def events_named(logged, name):
+    events, _ = logged()
+    return [e for e in events if e["event"] == name]
+
+
+def test_rate_limited_once_is_retried_and_answered(logged):
+    client = FakeOpenAI(status_error(429), EXPRESS)
+    turn = chat.run_turn(client, SETTINGS, "c", "How much is express?", Session())
+    assert turn.reply.endswith("Source: shipping_faq.docx")
+    assert len(client.calls) == 2
+    [retry_event] = events_named(logged, "model_call_retry")
+    assert (retry_event["status_code"], retry_event["attempt"]) == (429, 1)
+
+
+def test_retry_after_is_waited_for(retry_waits):
+    chat.run_turn(FakeOpenAI(status_error(429, {"retry-after": "2"}), EXPRESS), SETTINGS, "c", "Q", Session())
+    assert retry_waits == [2.0]
+
+
+def test_retry_after_too_long_falls_back_at_once(monkeypatch, capsys, logged, retry_waits):
+    client = FakeOpenAI(status_error(429, {"retry-after": "60"}), EXPRESS)
+    run_chat(monkeypatch, client, ["first", "second"])
+    out = capsys.readouterr().out
+    assert chat.FAILED_TURN_REPLY in out and "Source: shipping_faq.docx" in out  # next message still answered
+    assert retry_waits == []
+    [gave_up] = events_named(logged, "model_call_gave_up")
+    assert gave_up["reason"] == "retry_after_too_long"
+
+
+def test_server_error_on_every_attempt_ends_in_the_fallback(monkeypatch, capsys, logged):
+    client = FakeOpenAI(*OUTAGE, EXPRESS)
+    run_chat(monkeypatch, client, ["first", "second"])
+    out = capsys.readouterr().out
+    assert chat.FAILED_TURN_REPLY in out and "Traceback" not in out
+    assert "turn failed: InternalServerError" in out  # --debug line
+    assert len(events_named(logged, "model_call_retry")) == retry.MAX_ATTEMPTS - 1
+    [failed] = events_named(logged, "turn_failed")
+    assert (failed["error"], failed["status_code"]) == ("InternalServerError", 503)
+
+
+@pytest.mark.parametrize(
+    ("error", "gave_up"),
+    [
+        (timeout_error(), ["timeout"]),
+        (status_error(401), []),
+        (status_error(403), []),
+        (status_error(404), []),
+        (bad_request("invalid_value"), []),
+    ],
+)
+def test_timeouts_and_permanent_errors_get_one_attempt_then_the_fallback(monkeypatch, capsys, logged, error, gave_up):
+    client = FakeOpenAI(error, EXPRESS)
+    run_chat(monkeypatch, client, ["first", "second"])
+    out = capsys.readouterr().out
+    assert chat.FAILED_TURN_REPLY in out and "Source: shipping_faq.docx" in out
+    assert len(client.calls) == 2  # one attempt for "first", one for "second"
+    assert [e["reason"] for e in events_named(logged, "model_call_gave_up")] == gave_up
+    [failed] = events_named(logged, "turn_failed")
+    assert failed["error"] == type(error).__name__
+
+
+def test_retrying_a_tool_round_resends_the_results_without_rerunning_the_tool():
+    client = FakeOpenAI(tool_call_response(JAMES), status_error(429), fake_response("It has shipped.", queries=()))
+    session = Session()
+    turn = chat.run_turn(client, SETTINGS, "c", "Where is ORD-10422?", session)
+    assert turn.reply == "It has shipped."
+    assert session.order_lookups == 1  # the tool ran once
+    assert client.calls[1]["input"] == client.calls[2]["input"]  # the same results sent again
+
+
+def test_filter_on_a_tool_round_is_a_fallback_not_a_failure(monkeypatch, capsys, logged):
+    client = FakeOpenAI(
+        tool_call_response(JAMES), bad_request("content_filter", SHIELD), fake_response("Hi again.", queries=())
+    )
+    run_chat(monkeypatch, client, ["Where is ORD-10422?", "hello"])
+    out = capsys.readouterr().out
+    assert chat.FAILED_TURN_REPLY in out and chat.CONTENT_FILTERED_REPLY not in out
+    assert "tool results blocked by Foundry content filter (jailbreak)" in out
+    assert "Hi again." in out  # the chat carried on
+    assert [i["call_id"] for i in client.recorded] == ["call_1"]  # the conversation stays usable
+    assert "tokens in 7, out 3" in out  # round 1 was a real model call; its tokens are kept
+    [filtered] = events_named(logged, "message_filtered")
+    assert (filtered["round"], filtered["filters"]) == (2, ["jailbreak"])
+    assert (filtered["tool_calls"], filtered["input_tokens"], filtered["output_tokens"]) == (["get_order_status"], 7, 3)
+    assert events_named(logged, "turn_failed") == []
+
+
+def test_filter_on_a_tool_round_keeps_the_earlier_file_search_in_debug(capsys):
+    searched = tool_call_response(JAMES)
+    searched.output.insert(0, NS(type="file_search_call", queries=["order help"], results=[]))
+    turn = chat.run_turn(FakeOpenAI(searched, bad_request("content_filter", SHIELD)), SETTINGS, "c", "Q", Session())
+    chat.print_activity(turn)
+    out = capsys.readouterr().out
+    assert "file_search: order help" in out and "no file search" not in out
+    assert turn.agent_version == "8"
+
+
+def test_a_hanging_tool_reaches_the_model_as_json_and_the_model_answers(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(tools, "TOOL_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setitem(tools.HANDLERS, "get_order_status", lambda args, session: release.wait(5) and {})
+    apology = fake_response("Sorry, I can't look that up right now. Please contact the Help Centre.", queries=())
+    client = FakeOpenAI(tool_call_response(JAMES), apology)
+    try:
+        turn = chat.run_turn(client, SETTINGS, "c", "Where is ORD-10422?", Session())
+    finally:
+        release.set()
+    [item] = client.calls[1]["input"]
+    assert json.loads(item["output"])["error"] == "tool_timeout"
+    assert turn.reply.startswith("Sorry, I can't look that up")
+
+
+def test_a_bad_tool_argument_reaches_the_model_as_json_and_the_model_answers():
+    ask = fake_response("Could you give me the order ID in the form ORD-12345?", queries=())
+    client = FakeOpenAI(tool_call_response({"order_id": 10422, "email": "j@x.com"}), ask)
+    session = Session()
+    turn = chat.run_turn(client, SETTINGS, "c", "Where is order 10422?", session)
+    [item] = client.calls[1]["input"]
+    assert json.loads(item["output"])["error"] == "invalid_arguments"
+    assert session.order_lookups == 0
+    assert turn.reply.startswith("Could you give me")
+
+
+def test_failed_file_search_replaces_the_reply(capsys, logged):
+    response = fake_response("Returns are accepted within 90 days.", cited=["returns_policy.pdf"])
+    [search] = [item for item in response.output if item.type == "file_search_call"]
+    search.status = "failed"
+    turn = chat.run_turn(FakeOpenAI(response), SETTINGS, "c", "Return window?", Session())
+    assert turn.reply == chat.SEARCH_FAILED_REPLY
+    assert turn.source_shown is False and "90 days" not in turn.reply
+    chat.print_activity(turn)
+    assert "file search failed (1)" in capsys.readouterr().out
+    [event] = events_named(logged, "file_search_failed")
+    assert event["failed_searches"] == 1
+
+
+def test_unexpected_error_in_a_turn_is_a_fallback_without_traceback(monkeypatch, capsys, logged):
+    # A bug in our own code, with customer text in its message.
+    client = FakeOpenAI(ValueError("bad data for james.okafor@example.com"), EXPRESS)
+    run_chat(monkeypatch, client, ["first", "second"])
+    out = capsys.readouterr().out
+    assert chat.FAILED_TURN_REPLY in out and "Source: shipping_faq.docx" in out
+    assert "Traceback" not in out and "james" not in out
+    [failed] = events_named(logged, "turn_failed")
+    assert failed["error"] == "ValueError"
+    assert "bad data" not in logged()[1]
+
+
+def test_response_without_token_details_still_answers():
+    response = fake_response("Express is $14.99.", cited=["shipping_faq.docx"])
+    response.usage = NS(input_tokens=10, output_tokens=5)
+    turn = chat.run_turn(FakeOpenAI(response), SETTINGS, "c", "Q", Session())
+    assert turn.reply.endswith("Source: shipping_faq.docx")
+    assert turn.reasoning_tokens == 0
+
+
+def test_main_turns_off_the_clients_own_retries(monkeypatch):
+    seen = {}
+
+    class Project:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get_openai_client(self, **kwargs):
+            seen.update(kwargs)
+            raise KeyboardInterrupt  # stop before any chat
+
+    monkeypatch.setattr(chat, "setup_logging", lambda: None)
+    monkeypatch.setattr(chat, "load_settings", lambda: SETTINGS)
+    monkeypatch.setattr(chat, "DefaultAzureCredential", Project)
+    monkeypatch.setattr(chat, "AIProjectClient", Project)
+    assert chat.main([]) == 130
+    assert seen == {"max_retries": 0, "timeout": retry.MODEL_TIMEOUT_SECONDS}
+
+
+# Every failure row of the plan's matrix, driven through chat() the way a customer
+# meets it: each first message gets a NovaMart reply, no traceback reaches the
+# screen, and the next message is still answered.
+
+
+def _failed_search():
+    response = fake_response("Returns are accepted within 90 days.", cited=["returns_policy.pdf"])
+    [search] = [item for item in response.output if item.type == "file_search_call"]
+    search.status = "failed"
+    return response
+
+
+def _no_token_details():
+    response = fake_response("First answer.", queries=())
+    response.usage = NS(input_tokens=10, output_tokens=5)
+    return response
+
+
+def _hanging_tool(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(tools, "TOOL_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setitem(tools.HANDLERS, "get_order_status", lambda args, session: release.wait(5) and {})
+    return release
+
+
+def _first():
+    return fake_response("First answer.", queries=())
+
+
+FAILURES = {
+    "rate_limited_once": lambda: [status_error(429), _first()],
+    "retry_after_honoured": lambda: [status_error(429, {"retry-after": "2"}), _first()],
+    "retry_after_too_long": lambda: [status_error(429, {"retry-after": "60"})],
+    "server_error_persists": lambda: list(OUTAGE),
+    "connection_error": lambda: [connection_error(), _first()],
+    "model_call_times_out": lambda: [timeout_error()],
+    "permanent_error": lambda: [status_error(403)],
+    "retry_on_tool_round": lambda: [tool_call_response(JAMES), status_error(429), _first()],
+    "filter_on_tool_round": lambda: [tool_call_response(JAMES), bad_request("content_filter", SHIELD)],
+    "tool_hangs": lambda: [tool_call_response(JAMES), _first()],
+    "bad_tool_argument": lambda: [tool_call_response({"order_id": 10422, "email": "j@x.com"}), _first()],
+    "file_search_failed": lambda: [_failed_search()],
+    "unexpected_exception": lambda: [ValueError("bad data")],
+    "missing_token_details": lambda: [_no_token_details()],
+}
+
+
+@pytest.mark.parametrize("failure", list(FAILURES))
+def test_every_failure_ends_in_a_reply_and_the_chat_carries_on(monkeypatch, capsys, failure):
+    release = _hanging_tool(monkeypatch) if failure == "tool_hangs" else threading.Event()
+    client = FakeOpenAI(*FAILURES[failure](), fake_response("Second answer.", queries=()))
+    try:
+        run_chat(monkeypatch, client, ["first", "second"])
+    finally:
+        release.set()
+    out = capsys.readouterr().out
+    replies_shown = [line for line in out.splitlines() if line.startswith("NovaMart: ")]
+    assert len(replies_shown) == 2, out
+    assert replies_shown[-1] == "NovaMart: Second answer."
+    assert "Traceback" not in out
+
+
+def test_a_429_when_the_chat_starts_is_retried_and_the_chat_runs(monkeypatch, capsys):
+    attempts = []
+    client = FakeOpenAI(fake_response("First answer.", queries=()))
+
+    def create(items):
+        attempts.append(items)
+        if len(attempts) == 1:
+            raise status_error(429)
+        return NS(id="conv_retried")
+
+    client.conversations.create = create
+    run_chat(monkeypatch, client, ["first"])
+    out = capsys.readouterr().out
+    assert len(attempts) == 2
+    assert "NovaMart: First answer." in out and "Traceback" not in out

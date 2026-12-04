@@ -54,6 +54,15 @@ def file_search_queries(response: Any) -> list[list[str]]:
     return [list(getattr(call, "queries", None) or []) for call in _items(response, "file_search_call")]
 
 
+def failed_file_searches(response: Any) -> int:
+    """How many file search calls in the response failed (status "failed").
+
+    A failed search means the answer could not be checked against the policy
+    documents, so chat.run_turn does not show it.
+    """
+    return sum(1 for call in _items(response, "file_search_call") if getattr(call, "status", None) == "failed")
+
+
 def retrieved_files(response: Any) -> list[str]:
     """File names file search actually returned, without duplicates.
 
