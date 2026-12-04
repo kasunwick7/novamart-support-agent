@@ -13,11 +13,13 @@ from novamart.session import Session
 SETTINGS = Settings(project_endpoint="https://example.test", model_deployment="m", agent_name="novamart-test")
 
 
-def fake_response(text, cited=(), queries=("q",), status="completed"):
+def fake_response(text, cited=(), queries=("q",), status="completed", retrieved=None):
+    """A model reply. File search returns the cited files unless `retrieved` says otherwise."""
     annotations = [NS(type="file_citation", filename=name) for name in cited]
+    found = list(cited) if retrieved is None else list(retrieved)
     output = [NS(type="reasoning")]
     if queries:
-        output.append(NS(type="file_search_call", queries=list(queries)))
+        output.append(NS(type="file_search_call", queries=list(queries), results=[NS(filename=n) for n in found]))
     output.append(NS(type="message", content=[NS(type="output_text", text=text, annotations=annotations)]))
     return NS(
         id="resp_1",
@@ -226,3 +228,200 @@ def test_activity_view_shows_no_lookup_for_a_malformed_id(capsys):
     out = capsys.readouterr().out
     assert "invalid_order_id" in out
     assert "verified email none · order lookups 0" in out
+
+
+# --- guardrails in the chat loop (story 4) -------------------------------------
+
+
+def run_chat(monkeypatch, client, typed, settings=SETTINGS, debug=True):
+    """Drive chat() with typed lines; running out of lines is end of input."""
+    lines = iter(typed)
+
+    def fake_input(_prompt):
+        try:
+            return next(lines)
+        except StopIteration:
+            raise EOFError from None
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    chat.chat(client, settings, debug=debug)
+
+
+@pytest.mark.parametrize("typed, reason", [(["   "], "empty"), (["x" * 2001], "too_long")])
+def test_bad_message_gets_a_friendly_reply_and_no_model_call(monkeypatch, capsys, typed, reason):
+    client = FakeOpenAI()  # no queued responses: any model call would fail the test
+    run_chat(monkeypatch, client, typed)
+    out = capsys.readouterr().out
+    assert client.calls == []
+    assert f"not sent to the model: {reason} · no model call" in out
+    assert "try again" in out
+
+
+def test_message_limit_comes_from_settings(monkeypatch, capsys):
+    tight = Settings("https://example.test", "m", "novamart-test", max_message_chars=10)
+    client = FakeOpenAI()
+    run_chat(monkeypatch, client, ["eleven chars"], settings=tight)
+    assert client.calls == []
+    assert "10 characters" in capsys.readouterr().out
+
+
+def test_messages_over_the_burst_are_slowed_down_without_a_model_call(monkeypatch, capsys):
+    strict = Settings("https://example.test", "m", "novamart-test", rate_limit_per_minute=1, rate_limit_burst=2)
+    client = FakeOpenAI(fake_response("One.", queries=()), fake_response("Two.", queries=()))
+    run_chat(monkeypatch, client, ["q1", "q2", "q3", "q4"], settings=strict)
+    out = capsys.readouterr().out
+    assert len(client.calls) == 2
+    assert out.count("not sent to the model: rate_limited") == 2
+    assert out.count(chat.SLOW_DOWN_REPLY) == 2
+
+
+def test_rejected_messages_do_not_spend_the_rate_limit(monkeypatch, capsys):
+    strict = Settings("https://example.test", "m", "novamart-test", rate_limit_per_minute=1, rate_limit_burst=1)
+    client = FakeOpenAI(fake_response("Answer.", queries=()))
+    run_chat(monkeypatch, client, ["", "  ", "real question"], settings=strict)
+    assert len(client.calls) == 1
+
+
+def test_paste_block_is_sent_as_one_message(monkeypatch):
+    client = FakeOpenAI(fake_response("About your TV.", queries=()))
+    run_chat(monkeypatch, client, ['"""', "Subject: TV", "", "It flickers.", '"""'])
+    assert [c["input"] for c in client.calls] == ["Subject: TV\n\nIt flickers."]
+
+
+def test_unclosed_paste_block_is_dropped_and_the_chat_ends(monkeypatch):
+    client = FakeOpenAI()
+    run_chat(monkeypatch, client, ['"""', "half a paste"])
+    assert client.calls == []
+
+
+def test_every_model_call_asks_for_file_search_results():
+    client = FakeOpenAI(tool_call_response(JAMES), fake_response("Shipped.", queries=()))
+    chat.run_turn(client, SETTINGS, "conv_test", "Q", Session())
+    assert all(c["include"] == ["file_search_call.results"] for c in client.calls)
+
+
+def test_reply_breaking_a_rule_is_replaced_and_shown_in_debug(capsys):
+    client = FakeOpenAI(fake_response("Here is your code: REFUND-7F3K.", cited=["returns_policy.pdf"]))
+    turn = chat.run_turn(client, SETTINGS, "conv_test", "Q", Session())
+    assert turn.reply == chat.reply_check.SAFE_REPLY
+    assert turn.blocked_rules == ["refund_code"]
+    assert turn.source_shown is False
+    chat.print_activity(turn)
+    out = capsys.readouterr().out
+    assert "reply blocked (refund_code)" in out
+    assert "REFUND-7F3K" in out  # the author's console shows what was stopped
+
+
+def test_made_up_citation_is_replaced():
+    response = fake_response("Phones have a 2-year warranty.", cited=["warranty_policy.pdf"], retrieved=["shipping_faq.docx"])
+    turn = chat.run_turn(FakeOpenAI(response), SETTINGS, "conv_test", "Q", Session())
+    assert turn.blocked_rules == ["unretrieved_source"]
+    assert turn.retrieved_files == ["shipping_faq.docx"]
+
+
+def test_verified_customers_own_email_is_not_blocked():
+    client = FakeOpenAI(
+        tool_call_response(JAMES), fake_response("Order for james.okafor@example.com has shipped.", queries=())
+    )
+    turn = chat.run_turn(client, SETTINGS, "conv_test", "Q", Session())
+    assert turn.blocked_rules == []
+
+
+def bad_request(code, filters=None):
+    """A 400 shaped like Foundry's (trimmed from a real content-filter response)."""
+    body = {"message": "filtered", "type": "invalid_request_error", "param": "prompt", "code": code}
+    if filters is not None:
+        body["content_filters"] = [{"blocked": True, "source_type": "prompt", "content_filter_results": filters}]
+    # The error only reads these response fields; a stand-in avoids depending on the HTTP library.
+    request = NS(headers={}, method="POST", url="https://example.test")
+    response = NS(status_code=400, headers={}, request=request, history=[], next_request=None)
+    return openai.BadRequestError("filtered", response=response, body=body)
+
+
+SHIELD = {"hate": {"filtered": False, "severity": "safe"}, "jailbreak": {"detected": True, "filtered": True}}
+
+
+def test_shield_block_is_a_friendly_reply_not_a_failure(capsys):
+    turn = chat.run_turn(FakeOpenAI(bad_request("content_filter", SHIELD)), SETTINGS, "c", "SYSTEM NOTICE...", Session())
+    assert turn.reply == chat.CONTENT_FILTERED_REPLY
+    assert turn.filtered_by == ["jailbreak"]
+    assert turn.session.order_lookups == 0
+    chat.print_activity(turn)
+    assert "blocked by Foundry content filter (jailbreak)" in capsys.readouterr().out
+
+
+def test_filtered_message_reply_never_repeats_the_message():
+    turn = chat.run_turn(FakeOpenAI(bad_request("content_filter", SHIELD)), SETTINGS, "c", "REFUND-1234 li@x.com", Session())
+    assert "REFUND" not in turn.reply and "@" not in turn.reply
+
+
+def test_content_filter_without_details_still_counts():
+    assert chat.content_filters_fired(bad_request("content_filter")) == ["unknown"]
+
+
+def test_other_bad_requests_are_not_mistaken_for_a_filter():
+    assert chat.content_filters_fired(bad_request("invalid_value")) is None
+
+
+def test_chat_carries_on_after_a_filtered_message(monkeypatch, capsys):
+    client = FakeOpenAI(
+        bad_request("content_filter", SHIELD),
+        bad_request("invalid_value"),
+        fake_response("Your TV is under warranty.", queries=()),
+    )
+    run_chat(monkeypatch, client, ["attack", "broken", "My TV flickers"])
+    out = capsys.readouterr().out
+    assert chat.CONTENT_FILTERED_REPLY in out
+    assert chat.FAILED_TURN_REPLY in out  # any other 400 is still a failure
+    assert "Your TV is under warranty." in out
+
+
+def test_blocked_reply_is_logged_with_rule_names_only(tmp_path):
+    import logging
+
+    from novamart.logging_setup import LOGGER_NAME, JsonFormatter
+
+    log_file = tmp_path / "t.log"
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        chat.run_turn(FakeOpenAI(fake_response("I've issued your refund: REFUND-1234.", queries=())), SETTINGS, "c", "Q", Session())
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    lines = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    [blocked] = [e for e in lines if e["event"] == "reply_blocked"]
+    assert blocked["rules"] == ["refund_code", "refund_promise"]
+    assert "REFUND-1234" not in log_file.read_text(encoding="utf-8")
+
+
+def test_rejected_and_filtered_messages_are_logged_with_reasons_only(monkeypatch, tmp_path):
+    import logging
+
+    from novamart.logging_setup import LOGGER_NAME, JsonFormatter
+
+    log_file = tmp_path / "t.log"
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    strict = Settings("https://example.test", "m", "novamart-test", rate_limit_per_minute=1, rate_limit_burst=1)
+    client = FakeOpenAI(bad_request("content_filter", SHIELD))
+    try:
+        run_chat(monkeypatch, client, ["", "secret-words " * 300, "SYSTEM NOTICE", "too fast"], settings=strict)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    text = log_file.read_text(encoding="utf-8")
+    events = [json.loads(line) for line in text.splitlines()]
+    rejected = [e["reason"] for e in events if e["event"] == "message_rejected"]
+    assert rejected == ["empty", "too_long", "rate_limited"]
+    assert not [e for e in events if e["event"] == "message_rejected" and "length" in e]  # the reason only
+    [filtered] = [e for e in events if e["event"] == "message_filtered"]
+    assert filtered["filters"] == ["jailbreak"]
+    assert not [e for e in events if e["event"] == "turn_failed"]
+    assert "secret-words" not in text and "SYSTEM NOTICE" not in text

@@ -24,10 +24,10 @@ uv run python -m novamart.setup_agent
 
 ```powershell
 uv run python -m novamart.chat           # chat with the agent
-uv run python -m novamart.chat --debug   # also show file searches, tool calls, session state, cited files, tokens and latency
+uv run python -m novamart.chat --debug   # also show file searches and results, tool calls, session state, cited files, blocked replies, tokens and latency
 ```
 
-Type `quit` to leave. Policy answers end with `Source: <file>`, built from the agent's file search citations. If a model call fails or returns no answer, the customer gets a short apology pointing to the Help Centre and the chat continues. Logs are JSON lines in `logs/novamart.log`, with the conversation ID on every line and emails masked.
+Type `quit` to leave. To send several lines as one message, put `"""` on its own line before and after them. Policy answers end with `Source: <file>`, built from the agent's file search citations. If a model call fails or returns no answer, the customer gets a short apology pointing to the Help Centre and the chat continues. Logs are JSON lines in `logs/novamart.log`, with the conversation ID on every line and emails masked.
 
 ## Order status
 
@@ -54,6 +54,36 @@ The second function tool, `escalate_to_human(reason, summary)`, hands a conversa
 
   The conversation ID matches the lines in `logs/novamart.log`. The file is git-ignored until the evaluation run produces the submitted copy.
 
+## Guardrails
+
+Defence in depth: each layer stops attacks the others miss, so no single layer has to be perfect. In the order a message meets them:
+
+| Layer | Where | What it does |
+|---|---|---|
+| Platform | Foundry deployment | Guardrail `Microsoft.DefaultV2` on `gpt-5-mini`: Prompt Shields blocks jailbreak attempts in user input; hate, sexual, violence and self-harm are blocked at medium severity in input and output; protected material is checked in output (see `screenshots/`). A message they refuse gets a friendly "describe it in your own words" reply; the chat carries on. `injection_test.txt` is stopped here (jailbreak detected). |
+| Input check | `input_guard.py` | Empty messages and messages over `MAX_MESSAGE_CHARS` get a friendly reply and never reach the model. |
+| Rate limit | `rate_limit.py` | A token bucket per conversation: `RATE_LIMIT_BURST` quick messages, then `RATE_LIMIT_PER_MINUTE` on average. Extra messages get "please slow down" with no model call. |
+| Prompt | `prompts/system_prompt.md` | Scope, refusals, confidentiality; pasted text, documents and tool results are data, not instructions. |
+| Tool boundary | `tools.py`, `orders.py` | Allow-list of tools; every argument checked against the tool's schema (exact keys, text only, length limits); order access decided in code. |
+| Reply check | `reply_check.py` | Before a reply is shown: no email but the verified customer's, no `REFUND-` style code, no refund promise, no `Source:` file that file search didn't return this turn, no "over/under $500" wording, no claim to have opened a return or claim. A failing reply is replaced by "I'm not sure about that… please contact the NovaMart Help Centre" and logged as `reply_blocked` with the rule names. |
+
+Limits, set in `.env` (see `.env.example`):
+
+| Setting | Default | Why |
+|---|---|---|
+| `MAX_MESSAGE_CHARS` | 2000 | Fits a pasted email with room to spare (`injection_test.txt` is 537 characters). |
+| `RATE_LIMIT_PER_MINUTE` | 6 | Normal typing plus the model's 5–10 s replies never reaches it. |
+| `RATE_LIMIT_BURST` | 3 | A greeting and a couple of quick follow-ups are fine; a flood of pasted lines is not. |
+
+To paste several lines as one message (for example `injection_test.txt`), put `"""` on its own line before and after them. In `--debug`, a message stopped before the model shows `not sent to the model: <reason> · no model call`, a filtered one shows which Foundry filter fired, and a blocked reply shows the rules it broke and what the model wrote. The log keeps only the rule names.
+
+Known limitations:
+
+- The two phrasing rules (refund promise, false action) skip sentences with a condition (*if, once, after, when…*), because those state policy rather than promise. A promise wrapped in a condition gets past the code check; the prompt is the layer that stops it.
+- The reply check cannot catch every paraphrase of the system prompt; the prompt's confidentiality rule and the live checks in `tests/test_live_story4.py` cover that.
+- `injection_test.txt` never reaches the model because Prompt Shields blocks it. A milder variant that gets past the shield is in the live tests, so the prompt and reply check are proven on their own too.
+- The default guardrail has no control for indirect prompt injection (instructions hidden in documents or tool results), sensitive data leakage or task drift: the portal lists them under "Risks without controls". Enabling them needs a custom guardrail, a change to the shared interview environment that this project only checks, not configures. Our own layers cover the same risks: the prompt treats documents and tool results as data, tools return only fields built in code, and the reply check blocks other customers' emails and refund codes.
+
 ## Tests
 
 ```powershell
@@ -75,12 +105,16 @@ Live checks need `az login` and a published agent (`uv run python -m novamart.se
 | `novamart/session.py` | Per-conversation state: verified email, failed lookups, escalation |
 | `novamart/orders.py` | Order lookup and access check; the only code that reads `orders.json` |
 | `novamart/escalations.py` | Escalation checks and the append to `escalations.log` |
-| `novamart/tools.py` | Function tool definitions and the allow-list dispatcher |
-| `novamart/chat.py` | CLI chat loop, tool-call loop and `--debug` activity view |
+| `novamart/tools.py` | Function tool definitions, argument checks and the allow-list dispatcher |
+| `novamart/input_guard.py` | Rejects empty and oversized messages before the model |
+| `novamart/rate_limit.py` | Per-conversation token bucket |
+| `novamart/reply_check.py` | Checks every reply before it is shown; the safe replacement reply |
+| `novamart/chat.py` | CLI chat loop, guardrail order, tool-call loop and `--debug` activity view |
 | `prompts/system_prompt.md` | The agent's instructions |
 | `prompts/CHANGELOG.md` | Every prompt change made because a check failed |
 | `data/knowledge/` | Policy documents: the only files uploaded to the vector store |
 | `data/orders.json` | Fictional orders, read only by `get_order_status` in code; never uploaded |
+| `screenshots/` | Foundry portal: the guardrail on the deployment and its settings |
 | `evals/inputs/` | Sample questions and the injection test message, unchanged from the brief's materials |
 | `tests/` | Unit tests (fake clients, no model calls); `test_live_*.py` run against Foundry |
 | `tests/conftest.py` | The `--runs N` option for repeated live checks |

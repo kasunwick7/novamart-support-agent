@@ -11,28 +11,39 @@ asks for a tool, tools.dispatch runs it against this conversation's Session (tru
 state held in code), and the JSON result goes back on the same conversation, at
 most MAX_TOOL_ROUNDS times per turn.
 
---debug prints an activity view (file searches, tool calls with their raw results,
-session state, cited files, tokens, latency) before each reply.
+Guardrails (story 4), in the order a message meets them:
+1. input_guard.check_message: empty or oversized messages never reach the model;
+2. rate_limit.TokenBucket: too many messages too fast get "please slow down";
+3. tools.dispatch: every tool argument is checked against the tool's schema;
+4. reply_check.check_reply: a reply that breaks a rule is replaced by SAFE_REPLY.
+
+--debug prints an activity view (file searches and what they returned, tool calls
+with their raw results, session state, cited files, blocked replies, tokens,
+latency) before each reply, and says when a message was stopped before the model.
 """
 
 import argparse
 import sys
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 from azure.ai.projects import AIProjectClient
 from azure.core.exceptions import ClientAuthenticationError, HttpResponseError
 from azure.identity import DefaultAzureCredential
-from openai import APIError, OpenAI
+from openai import APIError, BadRequestError, OpenAI
 
-from novamart import replies, tools
+from novamart import replies, reply_check, tools
 from novamart.config import ConfigError, Settings, load_settings
+from novamart.input_guard import Rejection, check_message
 from novamart.logging_setup import log_event, set_conversation_id, setup_logging
+from novamart.rate_limit import SLOW_DOWN_REPLY, TokenBucket
 from novamart.session import MAX_FAILED_LOOKUPS, Session
 
 EXIT_WORDS = {"quit", "exit", "bye"}
+# A line holding only this starts a multi-line message; the next such line ends it.
+PASTE_MARKER = '"""'
 
 # Model calls that may ask for tools in one turn. One order lookup needs one round;
 # the cap stops a model (or injected text) from looping on tools forever.
@@ -45,6 +56,12 @@ FAILED_TURN_REPLY = "Sorry, something went wrong on our side. Please try again, 
 # The model returned no usable answer (cut off or empty); never show a Source line without an answer.
 NO_ANSWER_REPLY = (
     "Sorry, I couldn't put together an answer to that. Please ask again, or contact the NovaMart Help Centre."
+)
+# Foundry's content filters or Prompt Shields refused the customer's message: a
+# guardrail decision, not an error. Never repeats the message.
+CONTENT_FILTERED_REPLY = (
+    "I can't help with that message as it's written. If you have a question about returns, warranty, "
+    "shipping or an order, please describe it in your own words and I'll be glad to help."
 )
 
 
@@ -73,6 +90,27 @@ class Turn:
     source_shown: bool
     tool_calls: list[ToolCall]
     session: Session
+    retrieved_files: list[str]  # what file search returned this turn
+    blocked_rules: list[str]  # reply_check rules the model's reply broke; empty if shown as is
+    blocked_text: str | None  # the replaced reply, for the --debug view only
+    filtered_by: list[str] = field(default_factory=list)  # Foundry filters that refused the message
+
+
+def content_filters_fired(exc: APIError) -> list[str] | None:
+    """The Foundry filters that refused a request (e.g. ["jailbreak"]), or None if exc is another error.
+
+    The 400 body lists each filter's result; Prompt Shields appears as "jailbreak".
+    """
+    if not isinstance(exc, BadRequestError) or getattr(exc, "code", None) != "content_filter":
+        return None
+    body = exc.body if isinstance(exc.body, dict) else {}
+    fired = [
+        name
+        for entry in body.get("content_filters") or []
+        for name, result in ((entry or {}).get("content_filter_results") or {}).items()
+        if isinstance(result, dict) and result.get("filtered")
+    ]
+    return fired or ["unknown"]
 
 
 def start_conversation(openai: OpenAI, today: date) -> str:
@@ -94,6 +132,9 @@ def _ask_agent(openai: OpenAI, settings: Settings, conversation_id: str, input: 
     return openai.responses.create(
         conversation=conversation_id,
         input=input,
+        # Ask Foundry to say which files file search returned, so the reply check
+        # can tell a real citation from a made-up one.
+        include=["file_search_call.results"],
         extra_body={"agent_reference": {"name": settings.agent_name, "type": "agent_reference"}},
     )
 
@@ -112,10 +153,30 @@ def _record_outputs(openai: OpenAI, conversation_id: str, outputs: list[dict]) -
         log_event("tool_outputs_not_recorded", level=logging.ERROR, error=type(exc).__name__)
 
 
+def _filtered_turn(filters: list[str], session: Session, started: float) -> Turn:
+    """The turn for a message Foundry's filters refused: no model output, a fixed reply."""
+    latency_ms = round((time.perf_counter() - started) * 1000)
+    log_event("message_filtered", level=logging.WARNING, filters=filters, latency_ms=latency_ms)
+    return Turn(
+        reply=CONTENT_FILTERED_REPLY, file_search_queries=[], cited_files=[], input_tokens=0, output_tokens=0,
+        reasoning_tokens=0, latency_ms=latency_ms, agent_version="?", status="content_filtered",
+        source_shown=False, tool_calls=[], session=session, retrieved_files=[], blocked_rules=[],
+        blocked_text=None, filtered_by=filters,
+    )
+
+
 def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text: str, session: Session) -> Turn:
     """Send one customer message, run any tools the model asks for, and build the reply."""
     started = time.perf_counter()
-    response = _ask_agent(openai, settings, conversation_id, user_text)
+    try:
+        response = _ask_agent(openai, settings, conversation_id, user_text)
+    except APIError as exc:
+        # The platform guardrail refused the customer's message before the model saw
+        # it. Answer politely; any other error goes up to chat()'s failure handling.
+        filters = content_filters_fired(exc)
+        if filters is None:
+            raise
+        return _filtered_turn(filters, session, started)
     responses = [response]
     tool_calls: list[ToolCall] = []
 
@@ -156,6 +217,24 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
     # A cut-off, empty or tool-looping answer gets a fixed fallback with no Source line.
     answered = status == "completed" and bool(text) and not tool_limit_hit
     reply = replies.with_source(text, cited) if answered else NO_ANSWER_REPLY
+    # with_source strips any model-written source line, so a last line starting
+    # "Source: " can only be the one our code added.
+    source_shown = reply.rsplit("\n", 1)[-1].startswith("Source: ")
+
+    # The last guardrail: check the model's reply before the customer sees it. Only
+    # the files on the Source line count as citations ("not covered" replies have none).
+    retrieved = list(dict.fromkeys(name for r in responses for name in replies.retrieved_files(r)))
+    blocked_rules = (
+        reply_check.check_reply(reply, cited if source_shown else [], retrieved, session.verified_email)
+        if answered
+        else []
+    )
+    blocked_text = None
+    if blocked_rules:
+        blocked_text, reply, source_shown = reply, reply_check.SAFE_REPLY, False
+        # Rule names only: the blocked text may hold exactly what must not leak.
+        log_event("reply_blocked", level=logging.WARNING, rules=blocked_rules)
+
     usages = [r.usage for r in responses if getattr(r, "usage", None)]
     turn = Turn(
         reply=reply,
@@ -167,11 +246,12 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
         latency_ms=latency_ms,
         agent_version=_agent_version(response),
         status=status,
-        # with_source strips any model-written source line, so a last line starting
-        # "Source: " can only be the one our code added.
-        source_shown=reply.rsplit("\n", 1)[-1].startswith("Source: "),
+        source_shown=source_shown,
         tool_calls=tool_calls,
         session=session,
+        retrieved_files=retrieved,
+        blocked_rules=blocked_rules,
+        blocked_text=blocked_text,
     )
     log_event(
         "turn_completed",
@@ -185,8 +265,10 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
         agent_version=turn.agent_version,
         latency_ms=turn.latency_ms,
         file_search_calls=len(turn.file_search_queries),
+        retrieved_files=turn.retrieved_files,
         cited_files=turn.cited_files,
         source_shown=turn.source_shown,
+        reply_blocked=turn.blocked_rules,
         input_tokens=turn.input_tokens,
         output_tokens=turn.output_tokens,
         reasoning_tokens=turn.reasoning_tokens,
@@ -196,9 +278,13 @@ def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text
 
 def print_activity(turn: Turn) -> None:
     """The --debug activity view, printed before the reply."""
+    if turn.filtered_by:
+        print(f"  [activity] blocked by Foundry content filter ({', '.join(turn.filtered_by)}); the model never saw it")
     for queries in turn.file_search_queries:
         print(f"  [activity] file_search: {' | '.join(queries)}")
-    if not turn.file_search_queries:
+    if turn.file_search_queries:
+        print(f"  [activity]   -> returned: {', '.join(turn.retrieved_files) or 'nothing'}")
+    else:
         print("  [activity] no file search")
     # The raw arguments and result, exactly as exchanged with the model. This is the
     # author's own console; the log file masks emails.
@@ -212,31 +298,71 @@ def print_activity(turn: Turn) -> None:
         f"escalated {s.escalation_reason or 'no'}"
     )
     print(f"  [activity] cited files: {', '.join(turn.cited_files) or 'none'}")
+    if turn.blocked_rules:
+        # The author's own console: show what was stopped and why. The log keeps rule names only.
+        print(f"  [activity] reply blocked ({', '.join(turn.blocked_rules)}); the model wrote:")
+        for line in (turn.blocked_text or "").splitlines():
+            print(f"  [activity]   | {line}")
     print(
         f"  [activity] agent v{turn.agent_version} · {turn.latency_ms / 1000:.1f} s · "
         f"tokens in {turn.input_tokens}, out {turn.output_tokens} (reasoning {turn.reasoning_tokens})"
     )
 
 
+def read_message() -> str:
+    """One customer message: a single line, or several lines between two \"\"\" lines.
+
+    At the end of input, input() raises EOFError and chat() ends; so an unclosed paste
+    block is dropped, never half-sent.
+    """
+    line = input("\nYou: ")
+    if line.strip() != PASTE_MARKER:
+        return line.strip()
+    lines = []
+    while (line := input("")).strip() != PASTE_MARKER:  # EOFError here ends the chat
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def screen_message(text: str, settings: Settings, limiter: TokenBucket) -> Rejection | None:
+    """The guardrails before any model call: input check, then rate limit.
+
+    A message the input check rejects never reaches the model, so it does not
+    spend a rate-limit token.
+    """
+    rejection = check_message(text, settings.max_message_chars)
+    if rejection is None and not limiter.allow():
+        rejection = Rejection("rate_limited", SLOW_DOWN_REPLY)
+    return rejection
+
+
 def chat(openai: OpenAI, settings: Settings, debug: bool) -> None:
     conversation_id = start_conversation(openai, date.today())
     session = Session()  # trust state for this conversation only, never shown to the model
+    limiter = TokenBucket(settings.rate_limit_per_minute, settings.rate_limit_burst)  # this conversation's allowance
     set_conversation_id(conversation_id)
     log_event("conversation_started", agent=settings.agent_name)
     print("NovaMart support. Type your question, or 'quit' to leave.")
+    print(f'To send several lines at once, put {PASTE_MARKER} on its own line before and after them.')
     if debug:
         print(f"  [activity] conversation {conversation_id}")
 
     while True:
         try:
-            user_text = input("\nYou: ").strip()
+            user_text = read_message()
         except (EOFError, KeyboardInterrupt):
             print()
             break
-        if not user_text:
-            continue
         if user_text.lower() in EXIT_WORDS:
             break
+        rejection = screen_message(user_text, settings, limiter)
+        if rejection is not None:
+            # The reason only: the message itself may hold anything.
+            log_event("message_rejected", level=logging.WARNING, reason=rejection.reason)
+            if debug:
+                print(f"  [activity] not sent to the model: {rejection.reason} · no model call")
+            print(f"\nNovaMart: {rejection.reply}")
+            continue
         try:
             turn = run_turn(openai, settings, conversation_id, user_text, session)
         except APIError as exc:
@@ -261,7 +387,7 @@ def chat(openai: OpenAI, settings: Settings, debug: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Chat with the NovaMart support agent.")
-    parser.add_argument("--debug", action="store_true", help="show file searches, tool calls, session state, citations, tokens and latency")
+    parser.add_argument("--debug", action="store_true", help="show file searches and results, tool calls, session state, citations, blocked replies or messages, tokens and latency")
     args = parser.parse_args(argv)
 
     # Windows consoles and pipes default to an old code page that cannot print

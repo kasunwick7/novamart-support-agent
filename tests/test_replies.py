@@ -22,6 +22,24 @@ def response(*items):
     return NS(output=[NS(type="reasoning"), *items])
 
 
+def found(*filenames):
+    return [NS(filename=name, file_id="assistant-x", score=0.5) for name in filenames]
+
+
+def test_retrieved_files_across_searches_without_duplicates():
+    r = response(
+        NS(type="file_search_call", queries=["a"], results=found("shipping_faq.docx", "returns_policy.pdf")),
+        NS(type="file_search_call", queries=["b"], results=found("returns_policy.pdf")),
+        message("x"),
+    )
+    assert replies.retrieved_files(r) == ["shipping_faq.docx", "returns_policy.pdf"]
+
+
+def test_retrieved_files_empty_without_results():
+    # results is None unless the request asked for it with include=
+    assert replies.retrieved_files(response(search("q"), message("x"))) == []
+
+
 def test_cited_files_in_first_cited_order_without_duplicates():
     r = response(message("x", [citation("b.pdf"), citation("a.pdf"), citation("b.pdf")]))
     assert replies.cited_files(r) == ["b.pdf", "a.pdf"]

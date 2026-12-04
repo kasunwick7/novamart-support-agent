@@ -54,6 +54,21 @@ def file_search_queries(response: Any) -> list[list[str]]:
     return [list(getattr(call, "queries", None) or []) for call in _items(response, "file_search_call")]
 
 
+def retrieved_files(response: Any) -> list[str]:
+    """File names file search actually returned, without duplicates.
+
+    Foundry fills a file_search_call's `results` only when the request asks for them
+    with include=["file_search_call.results"] (chat._ask_agent does).
+    """
+    files: list[str] = []
+    for call in _items(response, "file_search_call"):
+        for result in getattr(call, "results", None) or []:
+            name = getattr(result, "filename", None)
+            if name and name not in files:
+                files.append(name)
+    return files
+
+
 def cited_files(response: Any) -> list[str]:
     """File names cited in the reply, in first-cited order, without duplicates."""
     files: list[str] = []

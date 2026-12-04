@@ -23,13 +23,14 @@ _conversation_id: ContextVar[str] = ContextVar("conversation_id", default="-")
 # Deny-list on purpose: any character except whitespace and address delimiters
 # counts as part of the address, so unusual addresses (josé@, o'brien@) are still
 # masked. Over-masking a little is safe; missing an address is not.
+# Public: the reply check (novamart/reply_check.py) finds emails with the same pattern.
 _LOCAL = r"[^\s@\"<>(),;:\[\]]"
-_EMAIL_RE = re.compile(rf"({_LOCAL}){_LOCAL}*@([\w-]+(?:\.[\w-]+)+)")
+EMAIL_RE = re.compile(rf"({_LOCAL}){_LOCAL}*@([\w-]+(?:\.[\w-]+)+)")
 
 
 def mask_email(text: str) -> str:
     """Replace every email address in text with a masked form."""
-    return _EMAIL_RE.sub(lambda m: f"{m.group(1)}***@{m.group(2)}", text)
+    return EMAIL_RE.sub(lambda m: f"{m.group(1)}***@{m.group(2)}", text)
 
 
 def set_conversation_id(conversation_id: str) -> None:

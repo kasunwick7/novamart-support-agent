@@ -57,6 +57,50 @@ def test_non_text_arguments_are_rejected():
     assert session.order_lookups == 0
 
 
+# --- generic argument checks (story 4) ---
+
+
+@pytest.mark.parametrize(
+    "name, args, field",
+    [
+        ("get_order_status", {"order_id": "ORD-10422"}, "missing email"),
+        ("get_order_status", {"order_id": "ORD-10422", "email": JAMES, "admin": True}, "unexpected admin"),
+        ("get_order_status", {"order_id": "ORD-10422", "email": None}, "email must be text"),
+        ("get_order_status", {"order_id": ["ORD-10422"], "email": JAMES}, "order_id must be text"),
+        ("get_order_status", {"order_id": "ORD-10422", "email": "a" * 243 + "@example.com"}, "email must be text of at most 254"),
+        ("get_order_status", {"order_id": "ORD-10422" + " " * 12, "email": JAMES}, "order_id must be text of at most 20"),
+        ("escalate_to_human", {"reason": "legal", "summary": "x" * 1001}, "summary must be text of at most 1000"),
+        ("escalate_to_human", {"reason": "legal" * 5, "summary": "x"}, "reason must be text of at most 20"),
+        ("escalate_to_human", {"reason": "legal", "summary": "x", "conversation_id": "c"}, "unexpected conversation_id"),
+    ],
+)
+def test_bad_arguments_never_reach_the_handler(monkeypatch, name, args, field):
+    ran = []
+    monkeypatch.setitem(tools.HANDLERS, name, lambda *_: ran.append(1) or {"ok": True})
+    out, _ = call(name, args)
+    result = json.loads(out)
+    assert result["error"] == "invalid_arguments"
+    assert field in result["message"]
+    assert ran == []
+
+
+def test_argument_error_names_the_field_but_not_the_value():
+    out, _ = call("get_order_status", {"order_id": "ORD-10422", "email": "evil" * 100 + "@example.com"})
+    assert "evil" not in out
+
+
+def test_arguments_at_the_limits_reach_the_handler():
+    email = "a" * 242 + "@example.com"  # 254 characters
+    out, session = call("get_order_status", {"order_id": " ORD-10422 ", "email": email})
+    assert json.loads(out)["error"] == "not_found"
+    assert session.order_lookups == 1
+
+
+def test_every_tool_argument_has_a_length_limit():
+    for tool in tools.FUNCTION_TOOLS:
+        assert set(tool.parameters["properties"]) <= set(tools.MAX_ARGUMENT_LENGTHS)
+
+
 def test_a_crashing_tool_returns_json_not_a_stack_trace(monkeypatch):
     def boom(args, session):
         raise RuntimeError("disk on fire")
@@ -175,7 +219,8 @@ def test_invalid_reason_is_not_logged(escalation_log, tmp_path):
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
-        call("escalate_to_human", {"reason": "customer said: my card is 4111", "summary": "x"})
+        # Short enough to pass the length check, so it reaches escalate()'s own category check.
+        call("escalate_to_human", {"reason": "card 4111 furious", "summary": "x"})
     finally:
         logger.removeHandler(handler)
         handler.close()

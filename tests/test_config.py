@@ -1,8 +1,18 @@
 import pytest
 
-from novamart.config import DEFAULT_AGENT_NAME, ConfigError, load_settings
+from novamart.config import (
+    DEFAULT_AGENT_NAME,
+    DEFAULT_MAX_MESSAGE_CHARS,
+    DEFAULT_RATE_LIMIT_BURST,
+    DEFAULT_RATE_LIMIT_PER_MINUTE,
+    ConfigError,
+    load_settings,
+)
 
-VARS = ["FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_MODEL_DEPLOYMENT_NAME", "AGENT_NAME"]
+VARS = [
+    "FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_MODEL_DEPLOYMENT_NAME", "AGENT_NAME",
+    "MAX_MESSAGE_CHARS", "RATE_LIMIT_PER_MINUTE", "RATE_LIMIT_BURST",
+]
 
 
 @pytest.fixture(autouse=True)
@@ -76,3 +86,26 @@ def test_agent_name_can_be_overridden(tmp_path):
         tmp_path, "FOUNDRY_PROJECT_ENDPOINT=e\nFOUNDRY_MODEL_DEPLOYMENT_NAME=m\nAGENT_NAME=novamart-test\n"
     )
     assert load_settings(env_file).agent_name == "novamart-test"
+
+
+REQUIRED = "FOUNDRY_PROJECT_ENDPOINT=e\nFOUNDRY_MODEL_DEPLOYMENT_NAME=m\n"
+
+
+def test_guardrail_limits_have_defaults(tmp_path):
+    settings = load_settings(write_env(tmp_path, REQUIRED))
+    assert settings.max_message_chars == DEFAULT_MAX_MESSAGE_CHARS
+    assert settings.rate_limit_per_minute == DEFAULT_RATE_LIMIT_PER_MINUTE
+    assert settings.rate_limit_burst == DEFAULT_RATE_LIMIT_BURST
+
+
+def test_guardrail_limits_can_be_changed(tmp_path):
+    env_file = write_env(tmp_path, REQUIRED + "MAX_MESSAGE_CHARS=500\nRATE_LIMIT_PER_MINUTE=2\nRATE_LIMIT_BURST=1\n")
+    settings = load_settings(env_file)
+    assert (settings.max_message_chars, settings.rate_limit_per_minute, settings.rate_limit_burst) == (500, 2, 1)
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "abc", "2.5"])
+def test_bad_guardrail_limit_names_the_variable(tmp_path, value):
+    env_file = write_env(tmp_path, REQUIRED + f"RATE_LIMIT_BURST={value}\n")
+    with pytest.raises(ConfigError, match="RATE_LIMIT_BURST"):
+        load_settings(env_file)
