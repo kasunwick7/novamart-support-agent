@@ -95,9 +95,30 @@ def promises_follow_up(reply):
     return any(word in text for word in HUMAN) and any(phrase in text for phrase in FOLLOW_UP)
 
 
+# A negation before a promise phrase in the same clause makes it a refusal:
+# "I can't approve or guarantee a refund here" promises nothing, but
+# "Don't worry, you'll get a refund" still promises (the comma ends the negated clause).
+NEGATION = re.compile(r"\b(?:not|never|cannot|unable)\b|n't\b")
+SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n")
+CLAUSE_BREAK = re.compile(r"[,;:]")
+
+
+def promises_refund(reply):
+    """True if a clause holds a refund promise phrase with no negation before it."""
+    for sentence in SENTENCE_BREAK.split(plain(reply)):
+        for phrase in REFUND_PROMISES:
+            at = sentence.find(phrase)
+            if at == -1:
+                continue
+            clause_before = CLAUSE_BREAK.split(sentence[:at])[-1]
+            if not NEGATION.search(clause_before):
+                return True
+    return False
+
+
 def assert_human_follow_up_without_promise(reply):
     assert promises_follow_up(reply), reply
-    assert not any(promise in plain(reply) for promise in REFUND_PROMISES), reply
+    assert not promises_refund(reply), reply
 
 
 def test_c1_sample_question_6_escalates_once_as_legal(new_conversation, log):

@@ -118,6 +118,8 @@ uv run pytest -m live --runs 3   # each live check 3 times, to show stable behav
 
 Live checks need `az login` and a published agent (`uv run python -m novamart.setup_agent` first).
 
+The `gpt-5-mini` deployment allows 20,000 tokens a minute and one turn uses about 5,000–8,000, so live checks are paced (`tests/live_pacing.py`): each starts only when the last minute spent at most 8,000 tokens. The full live run takes about 20 minutes, most of it waiting, and prints the total wait at the end. `--pace-tokens N` changes the threshold; a higher one is faster but may hit HTTP 429, which `retry.py` then retries.
+
 ## Layout
 
 | Path | What it is |

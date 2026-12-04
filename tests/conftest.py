@@ -3,6 +3,9 @@
 --runs N repeats every live test N times, so a claim such as "passes 3 of 3 runs"
 in prompts/CHANGELOG.md is one command: uv run pytest -m live --runs 3
 
+Live tests are paced to the deployment's token limit (tests/live_pacing.py): each
+one starts only when the last minute spent at most --pace-tokens tokens.
+
 Every test writes escalations to a temporary file, never the repo's escalations.log
 (the submitted copy comes from the evaluation run). Live tests of stories 1 and 2
 run against an agent that can escalate, so this applies to all tests, not just story 3's.
@@ -10,8 +13,10 @@ run against an agent that can escalate, so this applies to all tests, not just s
 
 import json
 import logging
+import time
 
 import pytest
+from live_pacing import TokenPacer
 
 from novamart import escalations, retry
 from novamart.logging_setup import LOGGER_NAME, JsonFormatter
@@ -62,8 +67,53 @@ def logged(tmp_path):
     handler.close()
 
 
+# The deployment allows 20,000 tokens a minute; a turn uses about 5,000-8,000.
+# Starting a test only at 8,000 or less leaves room for about two turns before
+# Azure would answer 429 (and retry.py's Retry-After waits cover the rest).
+DEFAULT_PACE_TOKENS = 8000
+PACER = pytest.StashKey[TokenPacer]()
+
+
+@pytest.fixture(scope="session")
+def token_pacer(pytestconfig):
+    """One pacer for the run, listening to the novamart logger's token counts."""
+    pacer = TokenPacer()
+    logger = logging.getLogger(LOGGER_NAME)
+    old_level = logger.level
+    logger.addHandler(pacer)
+    logger.setLevel(logging.INFO)  # turn_completed is INFO; the default level would drop it
+    pytestconfig.stash[PACER] = pacer
+    yield pacer
+    logger.removeHandler(pacer)
+    logger.setLevel(old_level)
+
+
+@pytest.fixture(autouse=True)
+def pace_live_tests(request):
+    """Before each live test, wait until the last minute's tokens leave room for it."""
+    if not request.node.get_closest_marker("live"):
+        return
+    pacer = request.getfixturevalue("token_pacer")
+    wait = pacer.seconds_until_under(request.config.getoption("pace_tokens"))
+    if wait:
+        pacer.total_wait_s += wait
+        time.sleep(wait)
+
+
+def pytest_terminal_summary(terminalreporter, config):
+    pacer = config.stash.get(PACER, None)
+    if pacer is not None:
+        terminalreporter.write_line(f"live tests paced to the token limit: waited {pacer.total_wait_s:.0f} s in total")
+
+
 def pytest_addoption(parser):
     parser.addoption("--runs", type=int, default=1, help="run each live test N times (default 1)")
+    parser.addoption(
+        "--pace-tokens",
+        type=int,
+        default=DEFAULT_PACE_TOKENS,
+        help=f"start each live test only when the last minute spent at most this many tokens (default {DEFAULT_PACE_TOKENS})",
+    )
 
 
 def pytest_generate_tests(metafunc):
