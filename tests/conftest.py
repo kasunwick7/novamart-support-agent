@@ -1,8 +1,23 @@
-"""Shared pytest options.
+"""Shared pytest options and fixtures.
 
 --runs N repeats every live test N times, so a claim such as "passes 3 of 3 runs"
 in prompts/CHANGELOG.md is one command: uv run pytest -m live --runs 3
+
+Every test writes escalations to a temporary file, never the repo's escalations.log
+(the submitted copy comes from the evaluation run). Live tests of stories 1 and 2
+run against an agent that can escalate, so this applies to all tests, not just story 3's.
 """
+
+import pytest
+
+from novamart import escalations
+
+
+@pytest.fixture(autouse=True)
+def escalations_log(tmp_path, monkeypatch):
+    path = tmp_path / "escalations.log"
+    monkeypatch.setattr(escalations, "ESCALATIONS_LOG", path)
+    return path
 
 
 def pytest_addoption(parser):

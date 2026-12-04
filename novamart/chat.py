@@ -208,7 +208,8 @@ def print_activity(turn: Turn) -> None:
     s = turn.session
     print(
         f"  [activity] session: verified email {s.verified_email or 'none'} · "
-        f"order lookups {s.order_lookups} · failed lookups {s.failed_lookups}/{MAX_FAILED_LOOKUPS}"
+        f"order lookups {s.order_lookups} · failed lookups {s.failed_lookups}/{MAX_FAILED_LOOKUPS} · "
+        f"escalated {s.escalation_reason or 'no'}"
     )
     print(f"  [activity] cited files: {', '.join(turn.cited_files) or 'none'}")
     print(

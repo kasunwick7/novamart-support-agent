@@ -8,7 +8,8 @@ loop hands that to dispatch(), which:
 - turns any failure into a JSON error, never a stack trace;
 - returns JSON with sorted keys, so equal results are byte-identical.
 
-Story 3 adds escalate_to_human with one definition and one handler.
+Two tools: get_order_status (story 2) and escalate_to_human (story 3). Adding a
+tool means one definition in FUNCTION_TOOLS and one handler in HANDLERS.
 """
 
 import functools
@@ -19,8 +20,8 @@ from typing import Any
 
 from azure.ai.projects.models import FunctionTool
 
-from novamart import orders
-from novamart.logging_setup import log_event
+from novamart import escalations, orders
+from novamart.logging_setup import current_conversation_id, log_event
 from novamart.session import Session
 
 # What the model sees. With strict=True Foundry enforces the schema: both
@@ -45,7 +46,33 @@ GET_ORDER_STATUS = FunctionTool(
     strict=True,
 )
 
-FUNCTION_TOOLS = [GET_ORDER_STATUS]
+ESCALATE_TO_HUMAN = FunctionTool(
+    name="escalate_to_human",
+    description=(
+        "Hand this conversation to a human colleague, who will follow up with the customer. "
+        "Call it once, when the system prompt's escalation rules say so. Returns ok, or an error code."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            # enum: with strict=True, Foundry refuses any other value before our code runs.
+            "reason": {
+                "type": "string",
+                "enum": list(escalations.REASONS),
+                "description": "The most serious reason that applies: legal, then refund_over_500, then angry; other only if the customer asks for a human.",
+            },
+            "summary": {
+                "type": "string",
+                "description": "One or two sentences on this customer's issue, for the human colleague. No email addresses.",
+            },
+        },
+        "required": ["reason", "summary"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
+
+FUNCTION_TOOLS = [GET_ORDER_STATUS, ESCALATE_TO_HUMAN]
 
 
 @functools.cache
@@ -61,9 +88,19 @@ def _get_order_status(args: dict[str, Any], session: Session) -> dict[str, Any]:
     return orders.get_order_status(order_id, email or "", session, _orders())
 
 
+def _escalate_to_human(args: dict[str, Any], session: Session) -> dict[str, Any]:
+    reason, summary = args.get("reason"), args.get("summary")
+    if not isinstance(reason, str) or not isinstance(summary, str):
+        return {"ok": False, "error": "invalid_arguments", "message": "reason and summary must be text."}
+    # Code supplies what the model must not choose: the conversation ID and the log file.
+    # ESCALATIONS_LOG is read at call time, so tests can point it at a temporary file.
+    return escalations.escalate(reason, summary, session, current_conversation_id(), escalations.ESCALATIONS_LOG)
+
+
 # The allow-list: tool name -> handler(arguments, session). Nothing else can run.
 HANDLERS: dict[str, Callable[[dict[str, Any], Session], dict[str, Any]]] = {
     "get_order_status": _get_order_status,
+    "escalate_to_human": _escalate_to_human,
 }
 
 
@@ -94,12 +131,16 @@ def dispatch(name: str, arguments_json: str, session: Session) -> str:
                 log_event("tool_failed", level=logging.ERROR, tool=name, error=type(exc).__name__)
                 result = {"ok": False, "error": "tool_failed", "message": "The tool failed. Apologise and suggest the Help Centre."}
 
-    # The order ID is safe to log; the email is not logged at all (masking is a second guard).
+    # The order ID and escalation reason are safe to log. The email and the escalation
+    # summary (customer text) are not logged here at all; masking is a second guard.
+    known_args = args if isinstance(args, dict) else {}
     log_event(
         "tool_called",
         tool=name,
         result="ok" if result.get("ok") else result.get("error"),
-        order_id=args.get("order_id") if isinstance(args, dict) else None,
+        order_id=known_args.get("order_id"),
+        # Only a valid category: anything else is untrusted model text.
+        reason=known_args.get("reason") if known_args.get("reason") in escalations.REASONS else None,
         order_lookups=session.order_lookups,
         failed_lookups=session.failed_lookups,
     )

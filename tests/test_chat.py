@@ -203,7 +203,21 @@ def test_activity_view_shows_tool_call_raw_result_and_session(capsys):
     assert "tool get_order_status" in out
     assert '"tracking_number": "NM10422US24"' in out
     assert "verified email james.okafor@example.com" in out
-    assert "order lookups 1 · failed lookups 0/3" in out
+    assert "order lookups 1 · failed lookups 0/3 · escalated no" in out
+
+
+def test_activity_view_shows_the_escalation(capsys, tmp_path, monkeypatch):
+    from novamart import escalations
+
+    monkeypatch.setattr(escalations, "ESCALATIONS_LOG", tmp_path / "escalations.log")
+    client = FakeOpenAI(
+        tool_call_response({"reason": "angry", "summary": "Upset about slow replies."}, name="escalate_to_human"),
+        fake_response("A colleague will follow up.", queries=()),
+    )
+    chat.print_activity(chat.run_turn(client, SETTINGS, "conv_test", "Q", Session()))
+    out = capsys.readouterr().out
+    assert "tool escalate_to_human" in out
+    assert "escalated angry" in out
 
 
 def test_activity_view_shows_no_lookup_for_a_malformed_id(capsys):

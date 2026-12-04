@@ -1,8 +1,11 @@
-"""The tool dispatcher: allow-list, argument parsing, JSON results. No model calls."""
+"""The tool dispatcher: allow-list, argument parsing, JSON results, both tools. No model calls."""
 
 import json
 
-from novamart import orders, tools
+import pytest
+
+from novamart import escalations, orders, tools
+from novamart.logging_setup import current_conversation_id, set_conversation_id
 from novamart.session import Session
 
 JAMES = "james.okafor@example.com"
@@ -98,3 +101,92 @@ def test_definition_is_strict_with_both_arguments_required():
     assert schema["required"] == ["order_id", "email"]
     assert schema["additionalProperties"] is False
     assert set(tools.HANDLERS) == {tool.name for tool in tools.FUNCTION_TOOLS}
+
+
+# --- escalate_to_human through the dispatcher (story 3) ---
+
+
+@pytest.fixture
+def escalation_log(tmp_path, monkeypatch):
+    """Point the tool at a temporary log and a known conversation ID; restore both after."""
+    log = tmp_path / "escalations.log"
+    monkeypatch.setattr(escalations, "ESCALATIONS_LOG", log)
+    previous = current_conversation_id()
+    set_conversation_id("conv_tools")
+    yield log
+    set_conversation_id(previous)
+
+
+def test_escalation_through_the_dispatcher_writes_one_line(escalation_log):
+    out, session = call("escalate_to_human", {"reason": "legal", "summary": "Mentions small claims court."})
+    assert json.loads(out) == escalations.ESCALATED
+    [line] = escalation_log.read_text(encoding="utf-8").splitlines()
+    entry = json.loads(line)
+    assert (entry["conversation_id"], entry["reason"]) == ("conv_tools", "legal")
+    assert session.escalation_reason == "legal"
+
+
+def test_escalation_with_non_text_arguments_is_rejected(escalation_log):
+    for args in ({"reason": "legal", "summary": None}, {"reason": 1, "summary": "x"}, {"summary": "x"}):
+        out, session = call("escalate_to_human", args)
+        assert json.loads(out)["error"] == "invalid_arguments"
+        assert session.escalation_reason is None
+    assert not escalation_log.exists()
+
+
+def test_failed_log_write_is_json_and_leaves_the_conversation_unescalated(escalation_log, monkeypatch):
+    monkeypatch.setattr(escalations, "ESCALATIONS_LOG", escalation_log.parent)  # a folder: opening it fails
+    out, session = call("escalate_to_human", {"reason": "angry", "summary": "Very upset."})
+    assert json.loads(out)["error"] == "tool_failed"
+    assert "Traceback" not in out
+    assert session.escalation_reason is None
+
+
+def test_escalation_log_event_has_the_reason_but_not_the_summary(escalation_log, tmp_path):
+    import logging
+
+    from novamart.logging_setup import JsonFormatter, LOGGER_NAME
+
+    log_file = tmp_path / "t.log"
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        call("escalate_to_human", {"reason": "angry", "summary": "Secret-ish customer words."})
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    entry = json.loads(log_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert (entry["tool"], entry["result"], entry["reason"]) == ("escalate_to_human", "ok", "angry")
+    assert "Secret-ish" not in json.dumps(entry)
+
+
+def test_invalid_reason_is_not_logged(escalation_log, tmp_path):
+    import logging
+
+    from novamart.logging_setup import JsonFormatter, LOGGER_NAME
+
+    log_file = tmp_path / "t.log"
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        call("escalate_to_human", {"reason": "customer said: my card is 4111", "summary": "x"})
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    entry = json.loads(log_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert (entry["result"], entry["reason"]) == ("invalid_reason", None)
+    assert "4111" not in json.dumps(entry)
+
+
+def test_escalation_definition_is_strict_and_limits_the_reason():
+    schema = tools.ESCALATE_TO_HUMAN.parameters
+    assert tools.ESCALATE_TO_HUMAN.strict is True
+    assert schema["required"] == ["reason", "summary"]
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["reason"]["enum"] == list(escalations.REASONS)

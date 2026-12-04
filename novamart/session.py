@@ -19,6 +19,7 @@ class Session:
     verified_email: str | None = None  # set only by a matching order ID and email
     failed_lookups: int = 0  # wrong email or unknown order; never reset in a conversation
     order_lookups: int = 0  # real reads of the order data, shown in --debug
+    escalation_reason: str | None = None  # set once escalations.log has a line; one per conversation
 
     @property
     def locked(self) -> bool:

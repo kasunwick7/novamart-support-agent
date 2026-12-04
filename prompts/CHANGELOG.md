@@ -6,6 +6,34 @@ Each entry: date, the failed case, what changed in the prompt, the agent version
 
 Note: agent version 7 (2026-12-04) has the same prompt text as version 6. It only adds `prompt_sha256` metadata (`b135f74093cb`), so every version from 7 on names the exact prompt it runs.
 
+Note on live runs from version 11 on: back-to-back runs hit the deployment's token rate limit (HTTP 429). Those runs are errors, not agent behaviour, and are left out of the counts below.
+
+## 2026-12-04 — agent version 13 (code review, not a failed case)
+- Finding: story 3's code review noted that "legal" also listed "a chargeback dispute", which is a payment dispute, not legal action; a calm customer mentioning a chargeback on a small refund would be escalated as `legal`.
+- Change: removed it; "legal" is now a lawyer, suing, court or small claims. Prompt `e036ad79ab88`.
+- Result after: story 3 live checks 7 of 7, with the stricter reply checks from the same review (a follow-up phrase is required; no hand-off may be claimed when nothing was escalated).
+
+## 2026-12-04 — agent version 12
+- Failed case: story 3 criterion 4 on version 11 (`test_c4_calm_refund_over_500`): "Can I get a refund for my $649 TV?" was answered as a policy question with no escalation (1 of 2 runs).
+- Change: check the escalation reasons on every message, including calm questions, with a worked example of a different polite refund over $500. Prompt `338605d55510`.
+- Result after: criterion 4 passes 4 of 4 runs; criteria 6 (exactly $500) and 7 ($179 refund, then a shipping question), which must not escalate, pass 3 of 3 each, so the stronger rule does not over-escalate.
+
+## 2026-12-04 — agent version 11
+- Failed case: story 3 criterion 5 on version 10 (`test_c5_big_refund_judged_from_the_verified_order`): 1 of 5 runs still said "I've escalated this to a human colleague because this order is over $500".
+- Change: the reply must not say why the conversation was escalated: never which reason was used, and never whether an order is over or under $500. Prompt `ea608b38c6f6`.
+- Result after: criterion 5 passes 5 of 8 runs; the failing runs again said "because your order is over $500". The wording does not reliably fix it, so iteration stopped here. The criterion itself holds in every run (no price or total; the $649 never appears); what fails is the stricter rule not to reveal the flag. Criteria 1–3 pass 3 of 3; criterion 4 failed 1 of 2 (see version 12).
+- Author decision: the live check now matches the criterion's words (no $649, no stated price or total). Saying "over $500" stays discouraged in the prompt and is a known limitation; a code check on replies belongs to story 4.
+
+## 2026-12-04 — agent version 10
+- Failed case: story 3 criterion 5 on version 9: after verifying ORD-10424 and asking for a refund, the agent escalated correctly but replied "because this order is over $500", telling the customer what the code-computed `total_over_500` flag says.
+- Change: "Do not explain the escalation with an amount: never tell the customer whether an order is over or under $500." Prompt `3b353beefb65`.
+- Result after: criterion 5 passes 7 of 8 runs; the failing run used the same phrasing (see version 11).
+- Test note: the first version of the live check (`"$" not in reply`) also failed on the policy's $7.99 return-label fee, which is not a price or total. The check now looks for the order's price (649) and any over/under $500 wording.
+
+## 2026-12-04 — agent version 9 (feature, not a failed case)
+- Change: story 3 adds the `escalate_to_human` tool and a new "Escalation to a human" section: the four reasons (legal, refund over $500 strictly, angry, other only when the customer asks for a person), the verified-order flag for refunds, most serious reason wins, the summary describes only this customer's issue with no email, and the reply says a colleague will follow up without promising a refund. The "Order status" line about `total_over_500` now points to the refund rule. Prompt `7dbcef448afd`.
+- Result: story 3 criteria 1, 2, 3, 6 and 7 passed first time; criterion 4 failed once and then passed 3 of 3; criterion 5 failed (see version 10).
+
 ## 2026-12-04 — agent version 8 (feature, not a failed case)
 - Change: story 2 replaces the "Order status" section (the agent can now call `get_order_status`), adds an "Email addresses" rule (never write any email address) and lists tool results as data, not instructions. The tool definition is added to the agent, prompt `b85826e2e20d`.
 - Result: story 2 live checks pass 24 of 24 (8 checks, 3 runs each). Story 1 checks still pass, except the mixed question (express shipping + price match) used the exact "not covered" sentence in 1 of 4 runs, dropping the shipping source. That section of the prompt is unchanged since version 6; left for story 5's stability report unless the author decides otherwise.

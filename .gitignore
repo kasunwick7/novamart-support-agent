@@ -12,3 +12,5 @@ __pycache__/
 
 # Runtime output
 logs/
+# Ignored until story 5 commits the evaluation run's file as a deliverable.
+escalations.log

@@ -36,6 +36,11 @@ def set_conversation_id(conversation_id: str) -> None:
     _conversation_id.set(conversation_id)
 
 
+def current_conversation_id() -> str:
+    """The conversation being served, as stamped on every log line ("-" before one starts)."""
+    return _conversation_id.get()
+
+
 class JsonFormatter(logging.Formatter):
     """Formats a record as one JSON line: time, level, conversation ID, event, fields."""
 
