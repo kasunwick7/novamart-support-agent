@@ -127,6 +127,23 @@ def test_citation_marker_gaps_are_cleaned():
     assert not any(line.endswith(" ") for line in reply.splitlines())
 
 
+def test_raw_citation_marker_written_by_the_model_is_removed():
+    # From the first evaluation run (refund-earbuds-179, run 1), as the model wrote it.
+    text = "For faults reported after 48 hours follow the warranty claim process \ue200filecite\ue202turn0file0\ue202."
+    reply = replies.with_source(text, ["returns_policy.pdf"])
+    assert reply == "For faults reported after 48 hours follow the warranty claim process.\n\nSource: returns_policy.pdf"
+
+
+def test_raw_citation_marker_mid_sentence_and_well_formed_variant():
+    text = "Returns take 30 days \ue200cite\ue202turn0file1\ue201 and labels cost $7.99."
+    assert replies.with_source(text, []) == "Returns take 30 days and labels cost $7.99."
+
+
+def test_a_word_glued_to_the_end_of_a_marker_is_kept():
+    text = "Returns take 30 daysciteturn0file1Labels cost $7.99."
+    assert replies.with_source(text, []) == "Returns take 30 daysLabels cost $7.99."
+
+
 def test_failed_file_searches_counts_only_failed_calls():
     failed = NS(type="file_search_call", queries=["a"], status="failed")
     resp = response(search("x"), failed, failed, message("text"))

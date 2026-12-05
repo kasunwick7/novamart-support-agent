@@ -2,7 +2,7 @@
 
 import logging
 
-from live_pacing import WINDOW_S, TokenPacer
+from evals.pacing import WINDOW_S, TokenPacer
 
 
 class Clock:

@@ -3,7 +3,7 @@
 --runs N repeats every live test N times, so a claim such as "passes 3 of 3 runs"
 in prompts/CHANGELOG.md is one command: uv run pytest -m live --runs 3
 
-Live tests are paced to the deployment's token limit (tests/live_pacing.py): each
+Live tests are paced to the deployment's token limit (evals/pacing.py): each
 one starts only when the last minute spent at most --pace-tokens tokens.
 
 Every test writes escalations to a temporary file, never the repo's escalations.log
@@ -16,7 +16,7 @@ import logging
 import time
 
 import pytest
-from live_pacing import TokenPacer
+from evals.pacing import TokenPacer
 
 from novamart import escalations, retry
 from novamart.logging_setup import LOGGER_NAME, JsonFormatter

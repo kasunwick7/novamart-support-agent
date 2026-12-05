@@ -1,4 +1,4 @@
-"""Pace live tests to the model deployment's token limit.
+"""Pace live tests and the evaluation to the model deployment's token limit.
 
 The gpt-5-mini deployment allows 20,000 tokens a minute (Azure portal, or
 `az cognitiveservices account deployment list`), and one customer turn uses about

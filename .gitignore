@@ -12,5 +12,5 @@ __pycache__/
 
 # Runtime output
 logs/
-# Ignored until story 5 commits the evaluation run's file as a deliverable.
-escalations.log
+# Escalations from CLI chats. The submitted copy is evals/results/escalations.log, written by the evaluation run.
+/escalations.log

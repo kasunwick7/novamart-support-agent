@@ -24,6 +24,13 @@ _MODEL_SOURCE_LINE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+# A citation marker the model typed into its text instead of leaving it to Foundry,
+# e.g. U+E200 "filecite" U+E202 "turn0file0" U+E202 (seen once in 72 evaluation runs).
+# The markers are Unicode private-use characters; a label ("cite", "turn0file1") counts as
+# part of the marker only when another marker character follows it, so a word glued to
+# the end of a marker stays. The Source line comes from annotations.
+_RAW_CITATION_MARKER = re.compile(r"[\ue000-\uf8ff](?:\w*[\ue000-\uf8ff])*")
+
 # Spaces or tabs left where a citation marker was removed: before punctuation,
 # or doubled inside a line ("Policy  and"). Indentation at a line start is kept.
 _SPACE_BEFORE_PUNCTUATION = re.compile(r"[ \t]+([.,;:!?])")
@@ -115,6 +122,7 @@ def with_source(text: str, files: list[str]) -> str:
     for the documents the agent searched: none of them is a source for that answer.
     """
     cleaned = _MODEL_SOURCE_LINE.sub("", text)
+    cleaned = _RAW_CITATION_MARKER.sub("", cleaned)
     # Foundry strips its inline citation markers but leaves the space before them: "drones) ."
     cleaned = _SPACE_BEFORE_PUNCTUATION.sub(r"\1", cleaned)
     cleaned = _DOUBLE_SPACE.sub(" ", cleaned)
