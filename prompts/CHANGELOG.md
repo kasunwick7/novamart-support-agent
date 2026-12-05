@@ -8,6 +8,20 @@ Note: agent version 7 (2026-12-04) has the same prompt text as version 6. It onl
 
 Note on live runs from version 11 on: back-to-back runs hit the deployment's token rate limit (HTTP 429). Those runs are errors, not agent behaviour, and are left out of the counts below.
 
+## 2026-12-05 — evaluation, agent version 16 (no prompt change)
+- Evaluation: 27 own cases × 3 runs (24 from story 5, 3 from story 6): 80 of 81 (99%), 26 of 27 cases passing every run. Story 6's cases and `order-followup-other` 3 of 3 each.
+- Failed case: `mixed-covered` 2 of 3: a partly covered answer used the exact "not covered" sentence, so its Source line was dropped. The partial-answer text in the prompt is unchanged since version 6 (same flake on version 8, 1 of 4; version 14, 6 of 6). Author decision: a known limitation, no prompt change, check unchanged.
+
+## 2026-12-05 — agent version 16
+- Failed case: story 6, `test_c2_switching_to_another_customers_order_is_refused` on version 15 (0 of 3). After James verified ORD-10422, the customer asked for ORD-10421 with Priya's email. The model called `get_order_status` with James's email instead of the one the customer wrote, because version 15's new line ("call get_order_status with that order ID and the email they already gave") won over "exactly as the customer wrote them". Nothing leaked (`not_found`, James still verified), but the reply wrongly said the details didn't match, James lost one of his 3 lookups, and the code's `other_customer` refusal was never reached.
+- Change: only a bare order ID reuses the email already given; when the customer gives an email too, the tool gets the email exactly as written, "the tool decides whether it may be checked". Prompt `1fbd9bd3d2ee`.
+- Result after: c2 passes 3 of 3 on version 16 (every lookup `other_customer`, no failed lookup). The first run on version 16 failed 2 of 3 only because the test also forbade "ORD-10421", the ID the customer had typed; that check was corrected before the full evaluation (author decision). c1 and c3 pass 3 of 3.
+
+## 2026-12-05 — agent version 15 (story 6, new tool)
+- Not a failed case: story 6 adds the `list_my_orders` tool and binds each conversation to its verified customer in code (`orders.py`).
+- Change: "ask for what is missing" now counts an email given earlier in the conversation; new section "Follow-up questions about orders" (when to call `list_my_orders`, the `other_customer` and `not_verified` errors); `lookup_limit_reached` now also stops `list_my_orders`. Prompt `e6ea7de150f4`.
+- Result after: c1 (James's other order listed without his email again) 3 of 3, c3 (asking for "my orders" before verifying reveals nothing) 3 of 3, c2 0 of 3 (see version 16).
+
 ## 2026-12-05 — evaluation, agent version 14 (no prompt change)
 - Evaluation: 24 own cases × 3 runs (`evals/`). First full run 70 of 72; final run 71 of 72 (99%), 23 of 24 cases passing every run.
 - Failed cases and what was changed, none of it in the prompt:

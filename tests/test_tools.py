@@ -1,4 +1,4 @@
-"""The tool dispatcher: allow-list, argument parsing, JSON results, both tools. No model calls."""
+"""The tool dispatcher: allow-list, argument parsing, JSON results, every tool. No model calls."""
 
 import json
 import threading
@@ -244,3 +244,45 @@ def test_escalation_definition_is_strict_and_limits_the_reason():
     assert schema["required"] == ["reason", "summary"]
     assert schema["additionalProperties"] is False
     assert schema["properties"]["reason"]["enum"] == list(escalations.REASONS)
+
+
+# --- list_my_orders through the dispatcher (story 6) ---
+
+
+def test_list_my_orders_definition_is_strict_with_no_arguments():
+    tool = tools.LIST_MY_ORDERS
+    assert (tool.name, tool.strict) == ("list_my_orders", True)
+    assert tool.parameters["properties"] == {}
+    assert tool.parameters["additionalProperties"] is False
+    assert tool in tools.FUNCTION_TOOLS
+
+
+@pytest.mark.parametrize(
+    "args, field",
+    [
+        ({"email": "priya.nair@example.com"}, "unexpected email"),
+        ({"customer": "priya"}, "unexpected customer"),
+    ],
+)
+def test_list_my_orders_rejects_any_argument_before_the_handler(monkeypatch, args, field):
+    ran = []
+    monkeypatch.setitem(tools.HANDLERS, "list_my_orders", lambda *_: ran.append(1) or {"ok": True})
+    result = json.loads(call("list_my_orders", args)[0])
+    assert result["error"] == "invalid_arguments"
+    assert field in result["message"]
+    assert ran == []
+
+
+def test_follow_up_lists_only_the_verified_customers_orders():
+    _, session = call("get_order_status", {"order_id": "ORD-10422", "email": JAMES})
+    result = json.loads(call("list_my_orders", {}, session)[0])
+    assert [order["order_id"] for order in result["orders"]] == ["ORD-10422", "ORD-10436"]
+    # Switching to Priya's order with her real email is refused, and James stays verified.
+    switch = json.loads(call("get_order_status", {"order_id": "ORD-10421", "email": "priya.nair@example.com"}, session)[0])
+    assert switch["error"] == "other_customer"
+    assert session.verified_email == JAMES
+
+
+def test_list_my_orders_before_verifying_is_json_not_an_error():
+    result = json.loads(call("list_my_orders", "")[0])  # empty arguments string counts as {}
+    assert result["error"] == "not_verified"

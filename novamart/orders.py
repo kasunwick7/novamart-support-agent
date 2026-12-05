@@ -6,7 +6,10 @@ Who may see which order is decided here, in code, never by the model:
 - a wrong email and an unknown order get the very same result (NOT_FOUND), so
   nobody can probe which order IDs exist;
 - a match returns only a few agreed fields, never the email, prices or totals;
-- after MAX_FAILED_LOOKUPS failures the session is locked and nothing is read.
+- after MAX_FAILED_LOOKUPS failures the session is locked and nothing is read;
+- once an order is found, the conversation belongs to that customer (story 6):
+  another email is refused before anything is read, and list_my_orders lists
+  only the verified customer's orders, so it needs no arguments from the model.
 
 Pure functions plus a Session: no model or network calls, so tests cover all of it.
 """
@@ -53,6 +56,20 @@ LOOKUP_LIMIT_REACHED = {
     "error": "lookup_limit_reached",
     "message": "Too many unsuccessful lookups in this conversation. Do not try again; "
     "refer the customer to the NovaMart Help Centre.",
+}
+# Story 6. Returned before any data is read, whatever the order ID, so it says
+# nothing about which orders or emails exist; not counted as a failed lookup.
+OTHER_CUSTOMER = {
+    "ok": False,
+    "error": "other_customer",
+    "message": "This conversation is verified for one customer. Orders for a different email "
+    "can't be checked here. Share no order details.",
+}
+NOT_VERIFIED = {
+    "ok": False,
+    "error": "not_verified",
+    "message": "No order has been found in this conversation yet. Ask the customer for an order ID "
+    "and the email address used on it.",
 }
 
 
@@ -106,12 +123,37 @@ def get_order_status(order_id: str, email: str, session: Session, orders: dict[s
     if not customer_email:
         return dict(EMAIL_REQUIRED)
 
-    # 3. The lookup itself, and the access check, in code.
+    # 3. One customer per conversation: once verified, another email is refused
+    #    before anything is read. Not a failed lookup: nothing was looked up.
+    if session.verified_email is not None and customer_email != session.verified_email:
+        return dict(OTHER_CUSTOMER)
+
+    # 4. The lookup itself, and the access check, in code.
     session.order_lookups += 1
     order = orders.get(canonical_id)
     if order is None or normalise_email(order.get("customer_email", "")) != customer_email:
         session.failed_lookups += 1
         return dict(NOT_FOUND)
 
-    session.verified_email = customer_email
+    session.verified_email = customer_email  # first match binds; later matches are the same email
     return {"ok": True, "order": minimal_view(order)}
+
+
+def list_my_orders(session: Session, orders: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Every order of the verified customer, for "and what about my other order?".
+
+    Takes no customer input: whose orders to list comes only from the Session,
+    so the model cannot be talked into listing anyone else's.
+    """
+    if session.locked:
+        return dict(LOOKUP_LIMIT_REACHED)
+    if session.verified_email is None:
+        return dict(NOT_VERIFIED)
+
+    session.order_lookups += 1
+    mine = [
+        minimal_view(order)
+        for _, order in sorted(orders.items())  # by order ID, so the result is stable
+        if normalise_email(order.get("customer_email", "")) == session.verified_email
+    ]
+    return {"ok": True, "orders": mine}

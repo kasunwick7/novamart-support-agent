@@ -3,6 +3,11 @@
 The model can be talked into things ("I'm already verified", "reset your counter"),
 so anything that grants or limits access lives here. The model never sees this
 object; it only sees the tool results our code builds from it.
+
+One customer per conversation (story 6): verified_email is set by the first
+matching lookup and never changes after that. Follow-up questions ("and my other
+order?") are answered for that customer only; another customer's email is refused
+in orders.py before any data is read. A different customer starts a new conversation.
 """
 
 from dataclasses import dataclass
@@ -16,7 +21,7 @@ MAX_FAILED_LOOKUPS = 3
 class Session:
     """What this conversation has proven so far. One per conversation."""
 
-    verified_email: str | None = None  # set only by a matching order ID and email
+    verified_email: str | None = None  # set once by a matching order ID and email; never changed after
     failed_lookups: int = 0  # wrong email or unknown order; never reset in a conversation
     order_lookups: int = 0  # real reads of the order data, shown in --debug
     escalation_reason: str | None = None  # set once escalations.log has a line; one per conversation

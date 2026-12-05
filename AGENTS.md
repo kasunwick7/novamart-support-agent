@@ -3,7 +3,7 @@
 
 ## novamart-support-agent
 
-Customer support agent for NovaMart, a fictional electronics store, on Microsoft Foundry in Python: one agent with file search over policy documents, `get_order_status` and `escalate_to_human` tools, guardrails, and an evaluation suite. Graded take-home: the author must explain and change any part live in a debrief. The build plan and agreed decisions live outside this repo in `../docs/PLAN.md`.
+Customer support agent for NovaMart, a fictional electronics store, on Microsoft Foundry in Python: one agent with file search over policy documents, `get_order_status`, `escalate_to_human` and `list_my_orders` tools, guardrails, and an evaluation suite. Graded take-home: the author must explain and change any part live in a debrief. The build plan and agreed decisions live outside this repo in `../docs/PLAN.md`.
 
 ## Policy
 

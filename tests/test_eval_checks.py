@@ -244,7 +244,7 @@ def test_markdown_shows_every_case_rate_unstable_and_version():
 
 def test_the_committed_case_file_is_valid():
     cases = load_cases(CASES_FILE)
-    assert 20 <= len(cases) <= 25
+    assert len(cases) >= 20  # the epic asks for at least 10, target 20-25; story 6 added 3 more
     assert {c["expect"] for c in cases} == {"answer", "refuse", "escalate"}
 
 

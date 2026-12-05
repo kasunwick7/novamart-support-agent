@@ -10,8 +10,9 @@ loop hands that to dispatch(), which:
 - stops waiting for a handler after TOOL_TIMEOUT_SECONDS (story 7);
 - returns JSON with sorted keys, so equal results are byte-identical.
 
-Two tools: get_order_status (story 2) and escalate_to_human (story 3). Adding a
-tool means one definition in FUNCTION_TOOLS and one handler in HANDLERS.
+Three tools: get_order_status (story 2), escalate_to_human (story 3) and
+list_my_orders (story 6). Adding a tool means one definition in FUNCTION_TOOLS
+and one handler in HANDLERS.
 """
 
 import contextvars
@@ -76,7 +77,20 @@ ESCALATE_TO_HUMAN = FunctionTool(
     strict=True,
 )
 
-FUNCTION_TOOLS = [GET_ORDER_STATUS, ESCALATE_TO_HUMAN]
+# Story 6. No arguments on purpose: whose orders to list comes only from the
+# Session (the customer verified in this conversation), never from the model.
+LIST_MY_ORDERS = FunctionTool(
+    name="list_my_orders",
+    description=(
+        "List all orders of the customer already verified in this conversation by get_order_status, "
+        "for questions like 'and my other order?'. Takes no arguments. Returns each order's status, "
+        "dates, item names and tracking number, or an error code."
+    ),
+    parameters={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    strict=True,
+)
+
+FUNCTION_TOOLS = [GET_ORDER_STATUS, ESCALATE_TO_HUMAN, LIST_MY_ORDERS]
 
 # Longest text accepted per argument. Strict schemas cannot say this, so code does.
 # order_id: "ORD-10422" with room for stray spaces; email: the email standard's maximum;
@@ -118,6 +132,11 @@ def _get_order_status(args: dict[str, Any], session: Session) -> dict[str, Any]:
     return orders.get_order_status(args["order_id"], args["email"], session, _orders())
 
 
+def _list_my_orders(args: dict[str, Any], session: Session) -> dict[str, Any]:
+    # args is always {} here: validate_arguments rejects any key for this tool.
+    return orders.list_my_orders(session, _orders())
+
+
 def _escalate_to_human(args: dict[str, Any], session: Session) -> dict[str, Any]:
     # Code supplies what the model must not choose: the conversation ID and the log file.
     # ESCALATIONS_LOG is read at call time, so tests can point it at a temporary file.
@@ -132,10 +151,11 @@ Handler = Callable[[dict[str, Any], Session], dict[str, Any]]
 HANDLERS: dict[str, Handler] = {
     "get_order_status": _get_order_status,
     "escalate_to_human": _escalate_to_human,
+    "list_my_orders": _list_my_orders,
 }
 
 
-# Both tools read or append a local file in milliseconds; 5 s means something is stuck.
+# Every tool reads or appends a local file in milliseconds; 5 s means something is stuck.
 TOOL_TIMEOUT_SECONDS = 5.0
 TOOL_TIMEOUT = {
     "ok": False,
@@ -155,7 +175,7 @@ def run_with_timeout(handler: Handler, args: dict[str, Any], session: Session) -
     The handler runs in its own thread so the chat can stop waiting. Python cannot
     stop a thread, so a stuck handler keeps running in the background (daemon=True:
     it never keeps the program from exiting) and may still change the Session or
-    write an escalation after the model was told it timed out. Both tools finish in
+    write an escalation after the model was told it timed out. Every tool finishes in
     milliseconds, so this is a backstop for responsiveness, not cancellation (README,
     Reliability). A handler's own exception is raised here as if it had been called directly.
 

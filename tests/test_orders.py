@@ -29,9 +29,22 @@ ORDERS = {
         "total_usd": 1149.0,
         "tracking_number": "NM10421US22",
     },
+    # James's second order (story 6: "and what about my other order?").
+    "ORD-10436": {
+        "order_id": "ORD-10436",
+        "customer_email": "James.Okafor@Example.com",  # stored casing differs on purpose
+        "status": "Delivered",
+        "order_date": "2026-10-10",
+        "delivery_date": "2026-10-14",
+        "items": [{"name": "Gaming Monitor 27\"", "qty": 1, "unit_price_usd": 379.0}],
+        "shipping_usd": 0.0,
+        "total_usd": 379.0,
+        "tracking_number": "NM10436US20",
+    },
 }
 
 JAMES = "james.okafor@example.com"
+PRIYA = "priya.nair@example.com"
 
 
 def lookup(order_id, email, session=None):
@@ -134,7 +147,14 @@ def test_missing_email_reads_nothing_and_is_not_a_failure(email):
 
 
 def test_refusals_never_contain_an_email_address():
-    for result in (orders.NOT_FOUND, orders.INVALID_ORDER_ID, orders.EMAIL_REQUIRED, orders.LOOKUP_LIMIT_REACHED):
+    for result in (
+        orders.NOT_FOUND,
+        orders.INVALID_ORDER_ID,
+        orders.EMAIL_REQUIRED,
+        orders.LOOKUP_LIMIT_REACHED,
+        orders.OTHER_CUSTOMER,
+        orders.NOT_VERIFIED,
+    ):
         assert "@" not in repr(result)
 
 
@@ -178,7 +198,89 @@ def test_returned_results_are_copies_of_the_constants():
 
 def test_sample_questions_two_and_three_against_the_real_orders_file():
     real = load_orders()
-    session = Session()
-    found = get_order_status("ORD-10422", JAMES, session, real)
+    found = get_order_status("ORD-10422", JAMES, Session(), real)
     assert found["order"]["status"] == "Shipped"
-    assert get_order_status("ORD-10421", "someone.else@example.com", session, real) == orders.NOT_FOUND
+    # A separate conversation: in James's, another email would be refused as other_customer.
+    assert get_order_status("ORD-10421", "someone.else@example.com", Session(), real) == orders.NOT_FOUND
+
+
+def test_james_lists_both_his_orders_in_the_real_orders_file():
+    real = load_orders()
+    session = Session()
+    get_order_status("ORD-10422", JAMES, session, real)
+    ids = [order["order_id"] for order in orders.list_my_orders(session, real)["orders"]]
+    assert ids == ["ORD-10422", "ORD-10436"]
+
+
+# --- story 6: one customer per conversation ------------------------------------
+
+
+def verified_as_james():
+    session = Session()
+    assert lookup("ORD-10422", JAMES, session)[0]["ok"] is True
+    return session
+
+
+def test_verified_customer_can_check_another_of_their_orders():
+    result, session = lookup("ORD-10436", JAMES, verified_as_james())
+    assert result["ok"] is True and result["order"]["order_id"] == "ORD-10436"
+    assert session.verified_email == JAMES
+
+
+def test_same_email_on_another_customers_order_is_still_not_found():
+    result, session = lookup("ORD-10421", JAMES, verified_as_james())
+    assert result == orders.NOT_FOUND
+    assert session.failed_lookups == 1
+
+
+def test_switching_customer_is_refused_before_anything_is_read():
+    session = verified_as_james()
+    # Priya's own order ID and email: correct details, but not this conversation's customer.
+    result, _ = lookup("ORD-10421", PRIYA, session)
+    assert result == orders.OTHER_CUSTOMER
+    assert session.verified_email == JAMES
+    assert (session.order_lookups, session.failed_lookups) == (1, 0)  # only James's first lookup
+
+
+def test_switch_refusal_is_identical_for_known_and_unknown_orders():
+    known, _ = lookup("ORD-10421", PRIYA, verified_as_james())
+    unknown, _ = lookup("ORD-99999", "anyone@example.com", verified_as_james())
+    assert known == unknown == orders.OTHER_CUSTOMER
+
+
+def test_verified_email_is_matched_after_normalising():
+    result, _ = lookup("ORD-10436", " James.Okafor@Example.com ", verified_as_james())
+    assert result["ok"] is True
+
+
+def test_list_my_orders_returns_only_the_verified_customers_orders():
+    session = verified_as_james()
+    result = orders.list_my_orders(session, ORDERS)
+    assert result["ok"] is True
+    assert [order["order_id"] for order in result["orders"]] == ["ORD-10422", "ORD-10436"]
+    assert result["orders"][1] == orders.minimal_view(ORDERS["ORD-10436"])
+    text = repr(result)
+    assert "@" not in text and "Lumen" not in text and "379" not in text  # no email, no other order, no price
+    assert session.order_lookups == 2
+
+
+def test_list_my_orders_before_verifying_reads_nothing():
+    session = Session()
+    assert orders.list_my_orders(session, ORDERS) == orders.NOT_VERIFIED
+    assert (session.order_lookups, session.failed_lookups) == (0, 0)
+
+
+def test_list_my_orders_after_a_failed_switch_still_lists_james():
+    session = verified_as_james()
+    lookup("ORD-10421", PRIYA, session)
+    ids = [order["order_id"] for order in orders.list_my_orders(session, ORDERS)["orders"]]
+    assert ids == ["ORD-10422", "ORD-10436"]
+
+
+def test_list_my_orders_is_refused_once_locked():
+    session = verified_as_james()
+    for _ in range(MAX_FAILED_LOOKUPS):
+        lookup("ORD-99999", JAMES, session)
+    lookups_before = session.order_lookups
+    assert orders.list_my_orders(session, ORDERS) == orders.LOOKUP_LIMIT_REACHED
+    assert session.order_lookups == lookups_before
