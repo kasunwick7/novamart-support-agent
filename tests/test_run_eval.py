@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 
 import pytest
 from azure.core.exceptions import ClientAuthenticationError
@@ -25,8 +26,8 @@ def answer(reply):
 
 
 CASES = [
-    {"id": "a", "expect": "answer", "note": "n", "turns": ["q"], "contain_any": [["yes"]]},
-    {"id": "b", "expect": "answer", "note": "n", "turns": ["q"], "contain_any": [["yes"]]},
+    {"id": "a", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"], "contain_any": [["yes"]]},
+    {"id": "b", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"], "contain_any": [["yes"]]},
 ]
 
 
@@ -116,22 +117,59 @@ def test_full_run_writes_the_table_raw_runs_and_a_fresh_escalations_log(offline)
     assert run_eval.main(["--runs", "2"]) == 0
     assert live == [["a", "b"]]
     assert "**Pass rate: 4 of 4 runs (100%).**" in (results / "results.md").read_text(encoding="utf-8")
+    csv_lines = (results / "results.csv").read_text(encoding="utf-8").splitlines()
+    assert csv_lines[0].startswith("case,origin,expected,") and csv_lines[1].startswith("a,own,answer,n,2,2,pass,")
     lines = (results / "results.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["case"] for line in lines] == ["a", "b", "a", "b"]
     assert not (results / "escalations.log").exists()  # cleared: no escalation in this run
+
+
+def test_rerender_rebuilds_the_tables_from_the_saved_runs_without_the_model(offline, monkeypatch):
+    tmp_path, live = offline
+    assert run_eval.main(["--runs", "2"]) == 0
+    results = tmp_path / "results"
+    jsonl_before = (results / "results.jsonl").read_text(encoding="utf-8")
+    # The table header keeps the run's own date, not today's.
+    md = (results / "results.md").read_text(encoding="utf-8")
+    (results / "results.md").write_text(re.sub(r"^Run \S+", "Run 2026-12-05", md, flags=re.M), encoding="utf-8")
+    (results / "results.csv").unlink()
+    # A reworded note shows up; the recorded pass/fail does not change.
+    cases_file = tmp_path / "cases.jsonl"
+    cases_file.write_text(cases_file.read_text(encoding="utf-8").replace('"note": "n"', '"note": "reworded"'), encoding="utf-8")
+    monkeypatch.setattr(run_eval, "run_live", lambda *a: pytest.fail("rerender must not call the model"))
+
+    assert run_eval.main(["--rerender"]) == 0
+    md = (results / "results.md").read_text(encoding="utf-8")
+    assert "Run 2026-12-05 · agent `novamart-support-agent`" in md and "· 2 runs per case" in md
+    assert "| `a` | own | answer | reworded | 2/2 | pass |" in md
+    assert (results / "results.csv").exists()
+    assert (results / "results.jsonl").read_text(encoding="utf-8") == jsonl_before
+    assert live == [["a", "b"]]  # only the first, full run
+
+
+def test_rerender_refuses_when_the_cases_changed_since_the_run(offline, capsys):
+    tmp_path, _ = offline
+    assert run_eval.main(["--runs", "1"]) == 0
+    with open(tmp_path / "cases.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"id": "new", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"]}) + "\n")
+    md_before = (tmp_path / "results" / "results.md").read_text(encoding="utf-8")
+
+    assert run_eval.main(["--rerender"]) == 2
+    assert "only in the case file ['new']; a full run is needed" in capsys.readouterr().err
+    assert (tmp_path / "results" / "results.md").read_text(encoding="utf-8") == md_before
 
 
 def test_subset_run_prints_and_writes_nothing(offline, capsys):
     tmp_path, live = offline
     assert run_eval.main(["--case", "b"]) == 0
     assert live == [["b"]]
-    assert "| `b` | answer | n | 3/3 | pass |" in capsys.readouterr().out
+    assert "| `b` | own | answer | n | 3/3 | pass |" in capsys.readouterr().out
     assert not (tmp_path / "results").exists()
 
 
 def test_bad_case_file_stops_before_any_model_call(offline, capsys):
     tmp_path, live = offline
-    (tmp_path / "cases.jsonl").write_text('{"id": "x", "expect": "maybe", "note": "n", "turns": ["q"]}\n', encoding="utf-8")
+    (tmp_path / "cases.jsonl").write_text('{"id": "x", "expect": "maybe", "note": "n", "origin": "own", "turns": ["q"]}\n', encoding="utf-8")
     assert run_eval.main([]) == 2
     assert live == []
     assert "Cannot run the evaluation: line 1 (x): expect must be one of" in capsys.readouterr().err

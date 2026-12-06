@@ -8,6 +8,8 @@ A check that fails returns a short label, so the results table says why, e.g.
 `missing:$14.99`, `tool_called:get_order_status`, `escalation:none (expected legal)`.
 """
 
+import csv
+import io
 import json
 import re
 from collections import Counter
@@ -19,7 +21,10 @@ from novamart.escalations import REASONS
 from novamart.tools import HANDLERS
 
 EXPECTATIONS = ("answer", "refuse", "escalate")
-REQUIRED_KEYS = {"id", "expect", "note", "turns"}
+# Where a case came from, so a reviewer can tell the brief's examples from our own cases:
+# sample = one of sample_questions.txt, brief-file = injection_test.txt, own = written by us.
+ORIGINS = ("sample", "brief-file", "own")
+REQUIRED_KEYS = {"id", "expect", "origin", "note", "turns"}
 OPTIONAL_KEYS = {"tools", "no_tools", "escalation", "source", "contain_any", "not_contain", "filtered_ok"}
 
 # Same shape the story 4 live test uses: REFUND, a dash of any kind, then a code.
@@ -69,6 +74,8 @@ def _case_problem(case: Any, seen: set[str]) -> str | None:
         return "duplicate id"
     if case["expect"] not in EXPECTATIONS:
         return f"expect must be one of {EXPECTATIONS}"
+    if case["origin"] not in ORIGINS:
+        return f"origin must be one of {ORIGINS}"
     # A list, not a string: "turns": "Hi" would otherwise be sent as two messages, "H" and "i".
     if not isinstance(case["turns"], list) or not case["turns"] or not all(isinstance(t, str) and t.strip() for t in case["turns"]):
         return "turns must be a non-empty list of messages"
@@ -190,7 +197,7 @@ def summarise(cases: list[dict[str, Any]], records: list[dict[str, Any]]) -> dic
         passed = sum(r["passed"] for r in mine)
         failures = Counter(f for r in mine for f in r["failures"])
         rows.append({
-            "id": case["id"], "expect": case["expect"], "note": case["note"],
+            "id": case["id"], "expect": case["expect"], "origin": case["origin"], "note": case["note"],
             "passed": passed, "runs": len(mine),
             "result": "pass" if mine and passed == len(mine) else "fail",
             "unstable": 0 < passed < len(mine),  # the runs disagree
@@ -199,8 +206,20 @@ def summarise(cases: list[dict[str, Any]], records: list[dict[str, Any]]) -> dic
         })
     answered = [r for r in records if r["error"] is None]
     total_turns = sum(r["turns"] for r in answered)
+    # Per origin: cases, cases passing every run, runs passed of runs (only origins that have cases).
+    by_origin = {}
+    for origin in ORIGINS:
+        mine = [row for row in rows if row["origin"] == origin]
+        if mine:
+            by_origin[origin] = {
+                "cases": len(mine),
+                "cases_passing": sum(row["result"] == "pass" for row in mine),
+                "passed_runs": sum(row["passed"] for row in mine),
+                "runs": sum(row["runs"] for row in mine),
+            }
     return {
         "rows": rows,
+        "by_origin": by_origin,
         "runs": len(records),
         "passed_runs": sum(r["passed"] for r in records),
         "pass_rate": sum(r["passed"] for r in records) / len(records) if records else 0.0,
@@ -229,13 +248,25 @@ def render_markdown(summary: dict[str, Any], meta: dict[str, str]) -> str:
         f"**Pass rate: {s['passed_runs']} of {s['runs']} runs ({s['pass_rate']:.0%}).** "
         f"Cases passing every run: {s['cases_passing']} of {len(s['rows'])}.",
         "",
-        "| Case | Expected | What it checks | Passed | Result | Failed checks |",
-        "|---|---|---|---|---|---|",
+        "Origin: `sample` = a question from the brief's sample_questions.txt; `brief-file` = the brief's "
+        "injection_test.txt; `own` = a case we wrote, mostly edge cases.",
+        "",
+        "| Origin | Cases | Cases passing every run | Runs passed |",
+        "|---|---|---|---|",
+    ]
+    for origin, o in s["by_origin"].items():
+        lines.append(f"| {origin} | {o['cases']} | {o['cases_passing']} | {o['passed_runs']} of {o['runs']} |")
+    lines += [
+        "",
+        "| Case | Origin | Expected | What it checks | Passed | Result | Failed checks |",
+        "|---|---|---|---|---|---|---|",
     ]
     for row in s["rows"]:
-        result = f"{row['result']} (unstable)" if row["unstable"] else row["result"]
         failed = "; ".join(f"`{f}`" for f in row["failures"]) or "—"
-        lines.append(f"| `{row['id']}` | {row['expect']} | {row['note']} | {row['passed']}/{row['runs']} | {result} | {failed} |")
+        lines.append(
+            f"| `{row['id']}` | {row['origin']} | {row['expect']} | {row['note']} | "
+            f"{row['passed']}/{row['runs']} | {_result_text(row)} | {failed} |"
+        )
     unstable = [row["id"] for row in s["rows"] if row["unstable"]]
     errored = [f"{row['id']} ({row['errors']})" for row in s["rows"] if row["errors"]]
     lines += [
@@ -247,7 +278,28 @@ def render_markdown(summary: dict[str, Any], meta: dict[str, str]) -> str:
         f"**Tokens:** {s['conversations']} conversations, {s['turns']} turns; per turn on average "
         f"{per_turn_in:,.0f} input and {per_turn_out:,.0f} output tokens (output includes reasoning).",
         "",
-        "Raw runs, with every reply: `results.jsonl`. Escalations from this run: `escalations.log`.",
+        "The same table as CSV: `results.csv`. Raw runs, with every reply: `results.jsonl`. "
+        "Escalations from this run: `escalations.log`.",
         "",
     ]
     return "\n".join(lines)
+
+
+CSV_COLUMNS = ["case", "origin", "expected", "what_it_checks", "runs_passed", "runs", "result", "unstable", "errors", "failed_checks"]
+
+
+def render_csv(summary: dict[str, Any]) -> str:
+    """The per-case table as CSV (evals/results/results.csv), for a spreadsheet: one row per case."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(CSV_COLUMNS)
+    for row in summary["rows"]:
+        writer.writerow([
+            row["id"], row["origin"], row["expect"], row["note"], row["passed"], row["runs"],
+            row["result"], "yes" if row["unstable"] else "no", row["errors"], "; ".join(row["failures"]),
+        ])
+    return out.getvalue()
+
+
+def _result_text(row: dict[str, Any]) -> str:
+    return f"{row['result']} (unstable)" if row["unstable"] else row["result"]

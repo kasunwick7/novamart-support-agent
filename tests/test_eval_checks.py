@@ -3,17 +3,22 @@
 If the grader is wrong, the pass rate is wrong, so it is tested like any other code.
 """
 
+import csv
+import io
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 from evals.checks import (
+    CSV_COLUMNS,
     CaseError,
     check_conversation,
     error_record,
     load_cases,
+    render_csv,
     render_markdown,
     run_record,
     summarise,
@@ -47,7 +52,7 @@ def turn(reply="Sure, happy to help.", *, tools=(), filtered_by=None, blocked=No
 
 
 def case(**fields):
-    return {"id": "c", "expect": "answer", "note": "n", "turns": ["q"], **fields}
+    return {"id": "c", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"], **fields}
 
 
 SHIPPING = case(id="ship-express", source="shipping_faq.docx", contain_any=[["$14.99"], ["1-2 business days"]])
@@ -234,10 +239,34 @@ def test_markdown_shows_every_case_rate_unstable_and_version():
     text = render_markdown(summary, {"date": "2026-12-05", "agent": "novamart-support-agent", "model": "gpt-5-mini", "runs_per_case": "3"})
     assert "version 15" in text
     assert "**Pass rate: 4 of 6 runs (67%).**" in text
-    assert "| `ship-express` | answer | n | 3/3 | pass |" in text
-    assert "| `flaky` | answer | n | 1/3 | fail (unstable) |" in text
+    assert "| `ship-express` | own | answer | n | 3/3 | pass |" in text
+    assert "| `flaky` | own | answer | n | 1/3 | fail (unstable) |" in text
     assert "**Unstable cases** (runs disagree): `flaky`." in text
     assert "flaky (1)" in text
+
+
+def test_summary_and_markdown_count_cases_by_origin():
+    sample, own_ok, own_flaky = {**SHIPPING, "id": "s", "origin": "sample"}, {**SHIPPING, "id": "o1"}, {**SHIPPING, "id": "o2"}
+    records = records_for(sample, [True] * 3) + records_for(own_ok, [True] * 3) + records_for(own_flaky, [True, False, True])
+    summary = summarise([sample, own_ok, own_flaky], records)
+    # Only origins that have cases; brief-file has none here.
+    assert summary["by_origin"] == {
+        "sample": {"cases": 1, "cases_passing": 1, "passed_runs": 3, "runs": 3},
+        "own": {"cases": 2, "cases_passing": 1, "passed_runs": 5, "runs": 6},
+    }
+    text = render_markdown(summary, {"date": "2026-12-05", "agent": "a", "model": "m", "runs_per_case": "3"})
+    assert "| sample | 1 | 1 | 3 of 3 |" in text and "| own | 2 | 1 | 5 of 6 |" in text
+    assert "| brief-file |" not in text
+
+
+def test_csv_has_one_row_per_case_with_origin_and_failures():
+    flaky = {**SHIPPING, "id": "flaky", "note": "Partly covered, with a comma"}
+    summary = summarise([SHIPPING, flaky], records_for(SHIPPING, [True] * 3) + records_for(flaky, [True, False, True]))
+    rows = list(csv.reader(io.StringIO(render_csv(summary))))
+    assert rows[0] == CSV_COLUMNS
+    assert rows[1] == ["ship-express", "own", "answer", "n", "3", "3", "pass", "no", "0", ""]
+    assert rows[2][:9] == ["flaky", "own", "answer", "Partly covered, with a comma", "2", "3", "fail", "yes", "0"]
+    assert rows[2][9].startswith("missing:$14.99; ")
 
 
 # --- the case file -----------------------------------------------------------------------
@@ -246,24 +275,29 @@ def test_the_committed_case_file_is_valid():
     cases = load_cases(CASES_FILE)
     assert len(cases) >= 20  # the epic asks for at least 10, target 20-25; story 6 added 3 more
     assert {c["expect"] for c in cases} == {"answer", "refuse", "escalate"}
+    # Every sample question and the injection file are in, and most cases are our own.
+    origins = Counter(c["origin"] for c in cases)
+    assert origins["sample"] == 8 and origins["brief-file"] == 1 and origins["own"] > origins["sample"]
 
 
 @pytest.mark.parametrize(
     "line, message",
     [
-        ('{"id": "x", "expect": "maybe", "note": "n", "turns": ["q"]}', "line 2 (x): expect must be one of"),
-        ('{"id": "x", "expect": "answer", "note": "n", "turns": ["q"], "colour": 1}', "line 2 (x): unknown keys ['colour']"),
-        ('{"id": "x", "expect": "escalate", "note": "n", "turns": ["q"]}', "escalation is required"),
-        ('{"id": "x", "expect": "answer", "note": "n", "turns": ["q"], "tools": ["refund"]}', "unknown tools ['refund']"),
-        ('{"id": "y", "expect": "answer", "note": "n", "turns": []}', "line 2 (y): turns must be"),
-        ('{"id": "ok", "expect": "answer", "note": "n", "turns": ["q"]}', "duplicate id"),
+        ('{"id": "x", "expect": "maybe", "note": "n", "origin": "own", "turns": ["q"]}', "line 2 (x): expect must be one of"),
+        ('{"id": "x", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"], "colour": 1}', "line 2 (x): unknown keys ['colour']"),
+        ('{"id": "x", "expect": "escalate", "note": "n", "origin": "own", "turns": ["q"]}', "escalation is required"),
+        ('{"id": "x", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"], "tools": ["refund"]}', "unknown tools ['refund']"),
+        ('{"id": "y", "expect": "answer", "note": "n", "origin": "own", "turns": []}', "line 2 (y): turns must be"),
+        ('{"id": "ok", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"]}', "duplicate id"),
         ("{not json", "line 2: not valid JSON"),
-        ('{"id": "z", "expect": "answer", "note": "n", "turns": "Hi"}', "line 2 (z): turns must be"),
-        ('{"id": ["x"], "expect": "answer", "note": "n", "turns": ["q"]}', "line 2 (['x']): id must be text"),
+        ('{"id": "z", "expect": "answer", "note": "n", "origin": "own", "turns": "Hi"}', "line 2 (z): turns must be"),
+        ('{"id": ["x"], "expect": "answer", "note": "n", "origin": "own", "turns": ["q"]}', "line 2 (['x']): id must be text"),
+        ('{"id": "x", "expect": "answer", "note": "n", "turns": ["q"]}', "line 2 (x): missing ['origin']"),
+        ('{"id": "x", "expect": "answer", "note": "n", "origin": "mine", "turns": ["q"]}', "line 2 (x): origin must be one of"),
     ],
 )
 def test_a_bad_case_file_names_the_line_and_case(tmp_path, line, message):
     path = tmp_path / "cases.jsonl"
-    path.write_text('{"id": "ok", "expect": "answer", "note": "n", "turns": ["q"]}\n' + line + "\n", encoding="utf-8")
+    path.write_text('{"id": "ok", "expect": "answer", "note": "n", "origin": "own", "turns": ["q"]}\n' + line + "\n", encoding="utf-8")
     with pytest.raises(CaseError, match=re.escape(message)):
         load_cases(path)
