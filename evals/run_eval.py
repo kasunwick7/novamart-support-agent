@@ -38,7 +38,7 @@ from azure.core.exceptions import ClientAuthenticationError
 
 from evals.checks import CaseError, error_record, load_cases, render_csv, render_markdown, run_record, summarise
 from evals.pacing import TokenPacer
-from novamart import escalations
+from novamart import cancellations, escalations
 from novamart.chat import run_turn, start_conversation
 from novamart.config import ConfigError, Settings, load_settings
 from novamart.logging_setup import LOGGER_NAME, log_event, set_conversation_id, setup_logging
@@ -208,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
             # Escalations go to a temporary file during the run, never the repo-root
             # escalations.log the CLI writes; a full run's copy is moved into the results at the end.
             escalations.ESCALATIONS_LOG = Path(scratch) / "escalations.log"
+            # Same for cancellations: an evaluation never cancels an order in the CLI's log.
+            cancellations.CANCELLATIONS_LOG = Path(scratch) / "cancellations.log"
             print(f"{len(cases)} cases × {args.runs} runs against agent {settings.agent_name}", flush=True)
             records = run_live(cases, args.runs, settings, pacer)
 

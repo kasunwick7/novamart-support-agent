@@ -6,7 +6,7 @@ in prompts/CHANGELOG.md is one command: uv run pytest -m live --runs 3
 Live tests are paced to the deployment's token limit (evals/pacing.py): each
 one starts only when the last minute spent at most --pace-tokens tokens.
 
-Every test writes escalations to a temporary file, never the repo's escalations.log
+Every test writes escalations and cancellations to temporary files, never the repo's logs
 (the submitted copy comes from the evaluation run). Live tests of stories 1 and 2
 run against an agent that can escalate, so this applies to all tests, not just story 3's.
 """
@@ -18,7 +18,7 @@ import time
 import pytest
 from evals.pacing import TokenPacer
 
-from novamart import escalations, retry
+from novamart import cancellations, escalations, retry
 from novamart.logging_setup import LOGGER_NAME, JsonFormatter
 
 
@@ -26,6 +26,13 @@ from novamart.logging_setup import LOGGER_NAME, JsonFormatter
 def escalations_log(tmp_path, monkeypatch):
     path = tmp_path / "escalations.log"
     monkeypatch.setattr(escalations, "ESCALATIONS_LOG", path)
+    return path
+
+
+@pytest.fixture(autouse=True)
+def cancellations_log(tmp_path, monkeypatch):
+    path = tmp_path / "cancellations.log"
+    monkeypatch.setattr(cancellations, "CANCELLATIONS_LOG", path)
     return path
 
 

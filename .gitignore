@@ -14,3 +14,5 @@ __pycache__/
 logs/
 # Escalations from CLI chats. The submitted copy is evals/results/escalations.log, written by the evaluation run.
 /escalations.log
+# Cancellations from CLI chats (cancel_order). Delete the file to restore every order's status.
+/cancellations.log

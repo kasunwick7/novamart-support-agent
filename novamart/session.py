@@ -25,6 +25,12 @@ class Session:
     failed_lookups: int = 0  # wrong email or unknown order; never reset in a conversation
     order_lookups: int = 0  # real reads of the order data, shown in --debug
     escalation_reason: str | None = None  # set once escalations.log has a line; one per conversation
+    # cancel_order's confirmation step, held in code: the first call only records
+    # the order here; the cancellation runs only on a second call for the same order
+    # in the customer's very next message (see cancellations.py).
+    customer_turns: int = 0  # customer messages sent to the model; chat.run_turn counts them
+    pending_cancellation: str | None = None  # order ID waiting for the customer's "yes"
+    pending_cancellation_turn: int = 0  # the customer_turns value when it was asked
 
     @property
     def locked(self) -> bool:

@@ -10,9 +10,9 @@ loop hands that to dispatch(), which:
 - stops waiting for a handler after TOOL_TIMEOUT_SECONDS (story 7);
 - returns JSON with sorted keys, so equal results are byte-identical.
 
-Three tools: get_order_status (story 2), escalate_to_human (story 3) and
-list_my_orders (story 6). Adding a tool means one definition in FUNCTION_TOOLS
-and one handler in HANDLERS.
+Four tools: get_order_status (story 2), escalate_to_human (story 3),
+list_my_orders (story 6) and cancel_order. Adding a tool means one definition in
+FUNCTION_TOOLS and one handler in HANDLERS.
 """
 
 import contextvars
@@ -25,7 +25,7 @@ from typing import Any
 
 from azure.ai.projects.models import FunctionTool
 
-from novamart import escalations, orders
+from novamart import cancellations, escalations, orders
 from novamart.logging_setup import current_conversation_id, log_event
 from novamart.session import Session
 
@@ -90,7 +90,30 @@ LIST_MY_ORDERS = FunctionTool(
     strict=True,
 )
 
-FUNCTION_TOOLS = [GET_ORDER_STATUS, ESCALATE_TO_HUMAN, LIST_MY_ORDERS]
+# Same two arguments and the same owner check as get_order_status. Confirmation is
+# enforced in cancellations.py, not by an argument: a "confirmed": true flag would be
+# the model's word, and the model can be talked into anything.
+CANCEL_ORDER = FunctionTool(
+    name="cancel_order",
+    description=(
+        "Cancel one NovaMart order. Needs the order ID and the email address used on the order. "
+        "Only orders with status Processing can be cancelled. The first call never cancels: it returns "
+        "confirmation_required, and you must ask the customer to confirm. Call it again for the same order "
+        "only after the customer confirms in their next message. Returns the result or an error code."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "order_id": {"type": "string", "description": "The order ID exactly as the customer gave it, e.g. ORD-10423."},
+            "email": {"type": "string", "description": "The email address the customer gave for the order."},
+        },
+        "required": ["order_id", "email"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
+
+FUNCTION_TOOLS = [GET_ORDER_STATUS, ESCALATE_TO_HUMAN, LIST_MY_ORDERS, CANCEL_ORDER]
 
 # Longest text accepted per argument. Strict schemas cannot say this, so code does.
 # order_id: "ORD-10422" with room for stray spaces; email: the email standard's maximum;
@@ -123,18 +146,38 @@ def validate_arguments(name: str, args: dict[str, Any]) -> dict[str, Any] | None
 
 @functools.cache
 def _orders() -> dict[str, dict[str, Any]]:
-    """orders.json, read once per process."""
+    """orders.json, read once per process. Never changed: cancellations live in their own log."""
     return orders.load_orders()
+
+
+def _current_orders() -> dict[str, dict[str, Any]]:
+    """The orders as they are now, with logged cancellations, so every tool sees the same status.
+
+    CANCELLATIONS_LOG is read at call time, so tests can point it at a temporary file.
+    """
+    return cancellations.with_cancellations(_orders(), cancellations.CANCELLATIONS_LOG)
 
 
 # Handlers run only after validate_arguments: every argument is present and is text.
 def _get_order_status(args: dict[str, Any], session: Session) -> dict[str, Any]:
-    return orders.get_order_status(args["order_id"], args["email"], session, _orders())
+    return orders.get_order_status(args["order_id"], args["email"], session, _current_orders())
 
 
 def _list_my_orders(args: dict[str, Any], session: Session) -> dict[str, Any]:
     # args is always {} here: validate_arguments rejects any key for this tool.
-    return orders.list_my_orders(session, _orders())
+    return orders.list_my_orders(session, _current_orders())
+
+
+def _cancel_order(args: dict[str, Any], session: Session) -> dict[str, Any]:
+    # Code supplies the conversation ID and the log file, as for escalations.
+    return cancellations.cancel_order(
+        args["order_id"],
+        args["email"],
+        session,
+        _current_orders(),
+        current_conversation_id(),
+        cancellations.CANCELLATIONS_LOG,
+    )
 
 
 def _escalate_to_human(args: dict[str, Any], session: Session) -> dict[str, Any]:
@@ -152,6 +195,7 @@ HANDLERS: dict[str, Handler] = {
     "get_order_status": _get_order_status,
     "escalate_to_human": _escalate_to_human,
     "list_my_orders": _list_my_orders,
+    "cancel_order": _cancel_order,
 }
 
 
@@ -251,5 +295,6 @@ def dispatch(name: str, arguments_json: str, session: Session) -> str:
         reason=checked_args.get("reason") if checked_args.get("reason") in escalations.REASONS else None,
         order_lookups=session.order_lookups,
         failed_lookups=session.failed_lookups,
+        pending_cancellation=session.pending_cancellation,
     )
     return to_json(result)

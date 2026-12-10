@@ -238,6 +238,9 @@ def _filtered_turn(
 def run_turn(openai: OpenAI, settings: Settings, conversation_id: str, user_text: str, session: Session) -> Turn:
     """Send one customer message, run any tools the model asks for, and build the reply."""
     started = time.perf_counter()
+    # Counted in code for cancel_order's confirmation step: a cancellation needs the
+    # customer's next message, not just a second tool call in the same turn.
+    session.customer_turns += 1
     try:
         response = _ask_agent(openai, settings, conversation_id, user_text)
     except APIError as exc:
@@ -384,7 +387,8 @@ def print_activity(turn: Turn) -> None:
     print(
         f"  [activity] session: verified email {s.verified_email or 'none'} · "
         f"order lookups {s.order_lookups} · failed lookups {s.failed_lookups}/{MAX_FAILED_LOOKUPS} · "
-        f"escalated {s.escalation_reason or 'no'}"
+        f"escalated {s.escalation_reason or 'no'} · "
+        f"cancellation awaiting confirmation {s.pending_cancellation or 'none'}"
     )
     print(f"  [activity] cited files: {', '.join(turn.cited_files) or 'none'}")
     if turn.blocked_rules:

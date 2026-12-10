@@ -9,7 +9,8 @@ Who may see which order is decided here, in code, never by the model:
 - after MAX_FAILED_LOOKUPS failures the session is locked and nothing is read;
 - once an order is found, the conversation belongs to that customer (story 6):
   another email is refused before anything is read, and list_my_orders lists
-  only the verified customer's orders, so it needs no arguments from the model.
+  only the verified customer's orders, so it needs no arguments from the model;
+- cancel_order (cancellations.py) uses the very same check_owner.
 
 Pure functions plus a Session: no model or network calls, so tests cover all of it.
 """
@@ -111,32 +112,47 @@ def minimal_view(order: dict[str, Any]) -> dict[str, Any]:
 
 def get_order_status(order_id: str, email: str, session: Session, orders: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Look up one order for the customer who placed it. Returns a result dict for the model."""
+    order, error = check_owner(order_id, email, session, orders)
+    if error is not None:
+        return error
+    return {"ok": True, "order": minimal_view(order)}
+
+
+def check_owner(
+    order_id: str, email: str, session: Session, orders: dict[str, dict[str, Any]]
+) -> tuple[dict[str, Any], None] | tuple[None, dict[str, Any]]:
+    """The access check shared by get_order_status and cancel_order.
+
+    Returns (order, None) when the email owns the order, else (None, error result).
+    Same rules for both tools: lock, validation, one customer per conversation,
+    and one identical NOT_FOUND for a wrong email or an unknown order.
+    """
     # 1. Locked sessions read nothing, whatever the arguments are.
     if session.locked:
-        return dict(LOOKUP_LIMIT_REACHED)
+        return None, dict(LOOKUP_LIMIT_REACHED)
 
     # 2. Validate before reading. These are not failures: nothing was looked up.
     canonical_id = normalise_order_id(order_id)
     if canonical_id is None:
-        return dict(INVALID_ORDER_ID)
+        return None, dict(INVALID_ORDER_ID)
     customer_email = normalise_email(email)
     if not customer_email:
-        return dict(EMAIL_REQUIRED)
+        return None, dict(EMAIL_REQUIRED)
 
     # 3. One customer per conversation: once verified, another email is refused
     #    before anything is read. Not a failed lookup: nothing was looked up.
     if session.verified_email is not None and customer_email != session.verified_email:
-        return dict(OTHER_CUSTOMER)
+        return None, dict(OTHER_CUSTOMER)
 
     # 4. The lookup itself, and the access check, in code.
     session.order_lookups += 1
     order = orders.get(canonical_id)
     if order is None or normalise_email(order.get("customer_email", "")) != customer_email:
         session.failed_lookups += 1
-        return dict(NOT_FOUND)
+        return None, dict(NOT_FOUND)
 
     session.verified_email = customer_email  # first match binds; later matches are the same email
-    return {"ok": True, "order": minimal_view(order)}
+    return order, None
 
 
 def list_my_orders(session: Session, orders: dict[str, dict[str, Any]]) -> dict[str, Any]:

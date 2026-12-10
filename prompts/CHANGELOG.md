@@ -8,6 +8,26 @@ Note: agent version 7 (2026-12-04) has the same prompt text as version 6. It onl
 
 Note on live runs from version 11 on: back-to-back runs hit the deployment's token rate limit (HTTP 429). Those runs are errors, not agent behaviour, and are left out of the counts below.
 
+## Summary
+
+The dated entries below give the details. In short, oldest first:
+
+* v2: "Do you price match?" was refused as off-topic. Rule added: NovaMart's own policies count as policy questions.
+* v3–v4: "not covered" replies still cited all three files. The exact sentence was introduced, together with a code rule that drops the Source line when it appears. Lesson: the prompt alone didn't fix it, the code did.
+* v5–v6: partly covered questions lost the source of the covered part. A partial-answer rule was added, with a worked example.
+* v10–v11: the agent said "because this order is over $500", leaking the hidden flag. The prompt wording didn't fix it reliably, so it moved to code: the `order_amount` rule in the reply check.
+* v12: a calm "$649 TV refund" wasn't escalated. Added "check escalation reasons on every message" with a worked example ($899).
+* v13: "chargeback" was removed from legal after code review, to avoid over-escalating.
+* v14: a milder injection made the model repeat "REFUND-1234" while refusing it. New rule: never write anything that looks like a refund code.
+* v15–v16: the stretch task. v15 made the model reuse James's email even when the customer gave Priya's. v16: only a bare order ID reuses the earlier email, and "the tool decides".
+
+Each failure got a minimal prompt change. Where prompt wording proved unreliable, the rule moved into code.
+
+## 2026-12-10 — agent version 17, not yet published (new tool: cancel_order)
+- Not a failed case: adds the `cancel_order(order_id, email)` tool. Only Processing orders can be cancelled; the owner check is `get_order_status`'s own (`orders.check_owner`); confirmation is enforced in code (`cancellations.py`): the first call returns `confirmation_required` and nothing is cancelled until a second call for the same order in the customer's next message.
+- Change: topic 4 is now "Order status and cancellations"; new section "Cancelling an order" (the two steps, never claim a cancellation the tool didn't return, `not_cancellable`, no refund promises, only the customer's own request counts). Prompt `e0389805434c`.
+- Result after: unit tests only (`tests/test_cancellations.py`, no model calls). Live behaviour not yet measured: publish with `setup_agent`, then run live checks.
+
 ## 2026-12-05 — evaluation, agent version 16 (no prompt change)
 - Evaluation: 27 own cases × 3 runs (24 from story 5, 3 from story 6): 80 of 81 (99%), 26 of 27 cases passing every run. Story 6's cases and `order-followup-other` 3 of 3 each.
 - Failed case: `mixed-covered` 2 of 3: a partly covered answer used the exact "not covered" sentence, so its Source line was dropped. The partial-answer text in the prompt is unchanged since version 6 (same flake on version 8, 1 of 4; version 14, 6 of 6). Author decision: a known limitation, no prompt change, check unchanged.
